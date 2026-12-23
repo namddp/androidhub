@@ -85,4 +85,4 @@ qemu-img convert -f raw -O luks \
   overlay_raw.img "${OUT_DIR}/overlay-ah-mask.img"
 shred -u luks.key 2>/dev/null || rm -f luks.key
 
-echo "Done! Copy all 5 images in ${OUT_DIR}/ into F:\\AndroidHubData\\vm-pack\\"
+echo "Done! Copy all 5 images in ${OUT_DIR}/ into L:\\AndroidHubData\\vm-pack\\"

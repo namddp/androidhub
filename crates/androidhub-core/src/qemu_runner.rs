@@ -42,9 +42,11 @@ pub struct LuksOverlayInfo {
 }
 
 pub fn preferred_vm_pack_dir() -> PathBuf {
-    let f_dir = PathBuf::from(r"F:\AndroidHubData\vm-pack");
+    if Path::new(r"L:\").exists() {
+        return PathBuf::from(r"L:\AndroidHubData\vm-pack");
+    }
     if Path::new(r"F:\").exists() {
-        return f_dir;
+        return PathBuf::from(r"F:\AndroidHubData\vm-pack");
     }
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
         return PathBuf::from(local_app).join("AndroidHub").join("vm-pack");
@@ -110,6 +112,7 @@ pub fn inspect_vm_environment() -> VmEnvironmentStatus {
     let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
     let search_dirs = vec![
         pack_dir.join("qemu"),
+        PathBuf::from(r"L:\AndroidHubData\bin"),
         PathBuf::from(r"F:\AndroidHubData\bin"),
         PathBuf::from(&local_app).join("AndroidHub").join("bin"),
         PathBuf::from(r"C:\Program Files\qemu"),
@@ -125,7 +128,9 @@ pub fn inspect_vm_environment() -> VmEnvironmentStatus {
     let luks_ready = luks_path.exists();
 
     VmEnvironmentStatus {
-        data_drive: if Path::new(r"F:\").exists() {
+        data_drive: if Path::new(r"L:\").exists() {
+            "L:\\".into()
+        } else if Path::new(r"F:\").exists() {
             "F:\\".into()
         } else {
             "C:\\".into()
@@ -253,7 +258,10 @@ pub fn create_luks_overlay_image(
 ) -> Result<LuksOverlayInfo, String> {
     let status = inspect_vm_environment();
     if status.qemu_img_path.is_empty() {
-        return Err("Chưa tìm thấy qemu-img.exe trong F:\\AndroidHubData\\vm-pack\\qemu".into());
+        return Err(format!(
+            "Chưa tìm thấy qemu-img.exe trong {}\\qemu",
+            status.vm_pack_dir
+        ));
     }
     if let Some(parent) = overlay_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -384,6 +392,7 @@ pub fn find_modem_sim_script() -> Option<PathBuf> {
     let mut candidates = vec![
         PathBuf::from("runtime/net/modem_sim.py"),
         PathBuf::from(r"F:\MMO\android-hub\runtime\net\modem_sim.py"),
+        PathBuf::from(r"L:\AndroidHubData\bin\modem_sim.py"),
         PathBuf::from(r"F:\AndroidHubData\bin\modem_sim.py"),
     ];
     if let Ok(exe) = std::env::current_exe() {

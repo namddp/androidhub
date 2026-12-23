@@ -108,6 +108,12 @@ pub fn find_android_sdk() -> Option<PathBuf> {
             }
         }
     }
+    for fallback in [r"L:\Android\Sdk", r"F:\Android\Sdk"] {
+        let p = PathBuf::from(fallback);
+        if p.exists() {
+            return Some(p);
+        }
+    }
     None
 }
 

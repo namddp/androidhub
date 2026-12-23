@@ -324,7 +324,7 @@ mod tests {
 
     #[test]
     fn test_qemu_luks_args_builder() {
-        let tmp = PathBuf::from(r"F:\AndroidHubData\vm-pack");
+        let tmp = PathBuf::from(r"L:\AndroidHubData\vm-pack");
         let ovl = tmp.join("overlay-ah-mask.img");
         let args = qemu_runner::build_qemu_launch_args_with_luks(
             &tmp,

@@ -131,7 +131,7 @@ pub fn launch_scrcpy_window(serial: &str, title: &str) -> Result<u32, String> {
     let scrcpy = if vm_env.scrcpy_ready {
         PathBuf::from(vm_env.scrcpy_path)
     } else {
-        return Err("Chưa tìm thấy scrcpy.exe trong F:\\AndroidHubData\\bin".to_string());
+        return Err("Chưa tìm thấy scrcpy.exe trong L:\\AndroidHubData\\bin".to_string());
     };
     let mut cmd = std::process::Command::new(scrcpy);
     cmd.args([
@@ -454,10 +454,13 @@ fn apply_identity_with_resetprop(
         );
     }
 
-    let resetprop_local = PathBuf::from(r"F:\AndroidHubData\bin\resetprop");
-    if !resetprop_local.exists() {
-        return Err("Không tìm thấy binary resetprop tại F:\\AndroidHubData\\bin\\resetprop".into());
-    }
+    let resetprop_candidates = [
+        PathBuf::from(r"L:\AndroidHubData\bin\resetprop"),
+        PathBuf::from(r"F:\AndroidHubData\bin\resetprop"),
+    ];
+    let Some(resetprop_local) = resetprop_candidates.into_iter().find(|p| p.exists()) else {
+        return Err("Không tìm thấy binary resetprop tại L:\\AndroidHubData\\bin\\resetprop".into());
+    };
 
     let mut push_rp = adb::hidden_command(&adb_bin);
     push_rp.args([
