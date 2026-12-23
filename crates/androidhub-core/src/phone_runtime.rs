@@ -223,6 +223,14 @@ fn apply_identity_with_resetprop(serial: &str, phone: &phones::PhoneProfile) {
 
         let script = cmds.join("; ");
         let _ = adb::adb_shell(serial, &["sh", "-c", &script]);
+
+        let device_display_name = match phone.preset.as_str() {
+            "poco-f6" => "POCO F6",
+            "lab-d" => "Galaxy S23 Ultra",
+            _ => "Galaxy A52 5G",
+        };
+        let _ = adb::adb_shell(serial, &["settings", "put", "global", "device_name", device_display_name]);
+        let _ = adb::adb_shell(serial, &["am", "force-stop", "com.android.settings"]);
     }
 }
 
@@ -254,9 +262,13 @@ pub fn spawn_boot_provisioner(
         // 1. Apply hardware/fingerprint/SIM identity via resetprop
         apply_identity_with_resetprop(&serial, &phone);
 
-        // 2. Apply GPS, timezone, smoothness tweaks, and local sing-box proxy
+        // 2. Apply GPS, timezone, realistic battery level, smoothness tweaks, and local sing-box proxy
         let _ = adb::adb_set_gps(&serial, phone.gps_lat, phone.gps_lon);
         let _ = adb::adb_set_timezone(&serial, &phone.timezone);
+        let batt_level = 35 + (phone.id.bytes().next().unwrap_or(17) % 50) as u8;
+        let _ = adb::adb_shell(&serial, &["dumpsys", "battery", "set", "ac", "0"]);
+        let _ = adb::adb_shell(&serial, &["dumpsys", "battery", "set", "usb", "0"]);
+        let _ = adb::adb_shell(&serial, &["dumpsys", "battery", "set", "level", &batt_level.to_string()]);
         let _ = adb::adb_shell(&serial, &["settings", "put", "global", "window_animation_scale", "0.5"]);
         let _ = adb::adb_shell(&serial, &["settings", "put", "global", "transition_animation_scale", "0.5"]);
         let _ = adb::adb_shell(&serial, &["settings", "put", "global", "animator_duration_scale", "0.5"]);
