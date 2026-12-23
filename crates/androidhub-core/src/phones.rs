@@ -29,6 +29,8 @@ pub struct PhoneProfile {
     pub gps_lat: f64,
     pub gps_lon: f64,
     pub sim_json: String,
+    pub arm_mode: String,
+    pub uptime_days: i64,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -47,6 +49,7 @@ pub struct PhonePreset {
 pub struct PhoneUpdateMeta {
     pub name: Option<String>,
     pub preset: Option<String>,
+    pub platform: Option<String>,
     pub country: Option<String>,
     pub locale: Option<String>,
     pub timezone: Option<String>,
@@ -57,6 +60,8 @@ pub struct PhoneUpdateMeta {
     pub notes: Option<String>,
     pub gps_lat: Option<f64>,
     pub gps_lon: Option<f64>,
+    pub arm_mode: Option<String>,
+    pub uptime_days: Option<i64>,
 }
 
 pub fn list_presets() -> Vec<PhonePreset> {
@@ -96,10 +101,15 @@ pub fn country_defaults(country: &str) -> (&'static str, &'static str, &'static 
     }
 }
 
+pub fn random_uptime_days() -> i64 {
+    let mut rng = rand::rng();
+    rng.random_range(10..=30)
+}
+
 pub fn list_phones(conn: &Connection) -> Result<Vec<PhoneProfile>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, name, preset, platform, runtime, adb_serial, country, locale, timezone, carrier, proxy, state, muted, rest_mode, folder, tags, notes, gps_lat, gps_lon, sim_json, created_at, updated_at
+            "SELECT id, name, preset, platform, runtime, adb_serial, country, locale, timezone, carrier, proxy, state, muted, rest_mode, folder, tags, notes, gps_lat, gps_lon, sim_json, arm_mode, uptime_days, created_at, updated_at
              FROM phones WHERE deleted = 0 ORDER BY updated_at DESC",
         )
         .map_err(|e| e.to_string())?;
@@ -126,8 +136,10 @@ pub fn list_phones(conn: &Connection) -> Result<Vec<PhoneProfile>, String> {
                 gps_lat: row.get::<_, f64>(17).unwrap_or(35.6762),
                 gps_lon: row.get::<_, f64>(18).unwrap_or(139.6503),
                 sim_json: row.get::<_, String>(19).unwrap_or_else(|_| "{}".into()),
-                created_at: row.get(20)?,
-                updated_at: row.get(21)?,
+                arm_mode: row.get::<_, String>(20).unwrap_or_else(|_| "ndk-arm64".into()),
+                uptime_days: row.get::<_, i64>(21).unwrap_or(18),
+                created_at: row.get(22)?,
+                updated_at: row.get(23)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -151,11 +163,17 @@ pub fn create_phone(
     let id = Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
     let (locale, timezone, carrier, lat, lon) = country_defaults(country);
+    let uptime_days = random_uptime_days();
+    let platform = if runtime == "qemu-redroid" {
+        "android14-qemu".to_string()
+    } else {
+        "android-35".to_string()
+    };
 
     conn.execute(
-        "INSERT INTO phones (id, name, preset, runtime, adb_serial, country, locale, timezone, carrier, proxy, gps_lat, gps_lon, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-        params![id, name, preset, runtime, adb_serial, country, locale, timezone, carrier, proxy, lat, lon, now, now],
+        "INSERT INTO phones (id, name, preset, platform, runtime, adb_serial, country, locale, timezone, carrier, proxy, gps_lat, gps_lon, arm_mode, uptime_days, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'ndk-arm64', ?14, ?15, ?16)",
+        params![id, name, preset, platform, runtime, adb_serial, country, locale, timezone, carrier, proxy, lat, lon, uptime_days, now, now],
     )
     .map_err(|e| e.to_string())?;
 
@@ -163,7 +181,7 @@ pub fn create_phone(
         id,
         name: name.to_string(),
         preset: preset.to_string(),
-        platform: if runtime == "qemu-redroid" { "android14-vm".into() } else { "android15".into() },
+        platform,
         runtime: runtime.to_string(),
         adb_serial: adb_serial.to_string(),
         country: country.to_string(),
@@ -180,6 +198,8 @@ pub fn create_phone(
         gps_lat: lat,
         gps_lon: lon,
         sim_json: "{}".to_string(),
+        arm_mode: "ndk-arm64".to_string(),
+        uptime_days,
         created_at: now.clone(),
         updated_at: now,
     })
@@ -193,6 +213,7 @@ pub fn update_phone_meta(conn: &Connection, id: &str, meta: PhoneUpdateMeta) -> 
 
     let name = meta.name.unwrap_or(current.name);
     let preset = meta.preset.unwrap_or(current.preset);
+    let platform = meta.platform.unwrap_or(current.platform);
     let country = meta.country.unwrap_or(current.country);
     let locale = meta.locale.unwrap_or(current.locale);
     let timezone = meta.timezone.unwrap_or(current.timezone);
@@ -203,11 +224,13 @@ pub fn update_phone_meta(conn: &Connection, id: &str, meta: PhoneUpdateMeta) -> 
     let notes = meta.notes.unwrap_or(current.notes);
     let gps_lat = meta.gps_lat.unwrap_or(current.gps_lat);
     let gps_lon = meta.gps_lon.unwrap_or(current.gps_lon);
+    let arm_mode = meta.arm_mode.unwrap_or(current.arm_mode);
+    let uptime_days = meta.uptime_days.unwrap_or(current.uptime_days).clamp(1, 365);
     let now = chrono::Utc::now().to_rfc3339();
 
     conn.execute(
-        "UPDATE phones SET name=?1, preset=?2, country=?3, locale=?4, timezone=?5, carrier=?6, proxy=?7, folder=?8, tags=?9, notes=?10, gps_lat=?11, gps_lon=?12, updated_at=?13 WHERE id=?14",
-        params![name, preset, country, locale, timezone, carrier, proxy, folder, tags, notes, gps_lat, gps_lon, now, id],
+        "UPDATE phones SET name=?1, preset=?2, platform=?3, country=?4, locale=?5, timezone=?6, carrier=?7, proxy=?8, folder=?9, tags=?10, notes=?11, gps_lat=?12, gps_lon=?13, arm_mode=?14, uptime_days=?15, updated_at=?16 WHERE id=?17",
+        params![name, preset, platform, country, locale, timezone, carrier, proxy, folder, tags, notes, gps_lat, gps_lon, arm_mode, uptime_days, now, id],
     )
     .map_err(|e| e.to_string())?;
 
@@ -279,6 +302,8 @@ pub fn generate_phone_identity(conn: &Connection, data_root: &Path, phone: &Phon
         "serial": serial,
         "mac": mac,
         "preset": phone.preset,
+        "arm_mode": phone.arm_mode,
+        "uptime_days": phone.uptime_days,
     });
     let modem_json = json!({
         "imei": imei,
@@ -308,7 +333,7 @@ pub fn generate_phone_identity(conn: &Connection, data_root: &Path, phone: &Phon
     Ok(modem_json)
 }
 
-pub fn create_isolated_avd(phone_id: &str, preset: &str) -> Result<String, String> {
+pub fn create_isolated_avd(phone_id: &str, preset: &str, platform: &str) -> Result<String, String> {
     let user_profile = std::env::var("USERPROFILE").map_err(|e| e.to_string())?;
     let avd_base = PathBuf::from(user_profile).join(".android").join("avd");
     std::fs::create_dir_all(&avd_base).map_err(|e| e.to_string())?;
@@ -324,8 +349,26 @@ pub fn create_isolated_avd(phone_id: &str, preset: &str) -> Result<String, Strin
         .trim_start_matches("\\\\?\\")
         .to_string();
 
+    let (target, sysdir, tag_id, tag_display, playstore) = if platform == "android-37.0" {
+        (
+            "android-37.0",
+            "system-images\\android-37.0\\google_apis_playstore\\x86_64\\",
+            "google_apis_playstore",
+            "Google Play",
+            "yes",
+        )
+    } else {
+        (
+            "android-35",
+            "system-images\\android-35\\google_apis\\x86_64\\",
+            "google_apis",
+            "Google APIs",
+            "no",
+        )
+    };
+
     let ini_path = avd_base.join(format!("{avd_name}.ini"));
-    let ini_content = format!("avd.ini.encoding=UTF-8\npath={dir_str}\ntarget=android-35\n");
+    let ini_content = format!("avd.ini.encoding=UTF-8\npath={dir_str}\ntarget={target}\n");
     std::fs::write(&ini_path, ini_content).map_err(|e| e.to_string())?;
 
     let (width, height, density, mfg, model) = match preset {
@@ -335,7 +378,7 @@ pub fn create_isolated_avd(phone_id: &str, preset: &str) -> Result<String, Strin
     };
 
     let config_ini = format!(
-        "PlayStore.enabled = no\n\
+        "PlayStore.enabled = {playstore}\n\
 abi.type = x86_64\n\
 avd.id = {avd_name}\n\
 avd.ini.encoding = UTF-8\n\
@@ -368,11 +411,11 @@ hw.ramSize = 4096\n\
 hw.screen = multi-touch\n\
 hw.sdCard = yes\n\
 hw.useext4 = yes\n\
-image.sysdir.1 = system-images\\android-35\\google_apis\\x86_64\\\n\
+image.sysdir.1 = {sysdir}\n\
 sdcard.size = 512 MB\n\
 showDeviceFrame = no\n\
-tag.display = Google APIs\n\
-tag.id = google_apis\n\
+tag.display = {tag_display}\n\
+tag.id = {tag_id}\n\
 vm.heapSize = 256M\n\
 hw.device.manufacturer = {mfg}\n\
 hw.device.name = {model}\n"
@@ -409,41 +452,69 @@ pub fn start_phone_process_with_proxy(
 ) -> Result<(), String> {
     if phone.runtime == "qemu-redroid" {
         let status = qemu_runner::inspect_vm_environment();
-        if !status.qemu_ready || !status.kernel_ready || !status.initrd_ready || !status.rootfs_ready {
+        if !status.qemu_ready {
             return Err(format!(
-                "Chưa có gói QEMU/Redroid tại '{}'. Hãy đặt bzImage, initrd.img, rootfs.img & qemu-system-x86_64.exe vào đó hoặc chọn runtime AVD/ADB.",
+                "Chưa có qemu-system-x86_64.exe trong '{}'.",
                 status.vm_pack_dir
             ));
         }
         let pack_dir = PathBuf::from(&status.vm_pack_dir);
         let phone_dir = pack_dir.join("phones").join(&phone.id);
-        let base_data = pack_dir.join("data-template.img");
         let overlay = phone_dir.join("data.qcow2");
-        if base_data.exists() && !status.qemu_img_path.is_empty() {
-            qemu_runner::create_qcow2_overlay(Path::new(&status.qemu_img_path), &base_data, &overlay)?;
+        let adb_port = phone_runtime::pick_free_port(6300);
+
+        if status.kernel_ready && status.initrd_ready && status.rootfs_ready {
+            let base_data = pack_dir.join("data-template.img");
+            if !status.qemu_img_path.is_empty() {
+                let base_opt = if base_data.exists() { Some(base_data.as_path()) } else { None };
+                qemu_runner::create_qcow2_disk(Path::new(&status.qemu_img_path), &overlay, base_opt)?;
+            }
+            let args = qemu_runner::build_qemu_launch_args(
+                &pack_dir,
+                &phone_dir,
+                adb_port,
+                30100,
+                &phone.preset,
+                "AH8812009911",
+                "a6:e8:d2:7e:b0:f4",
+            );
+            let child = adb::hidden_command(&PathBuf::from(&status.qemu_path))
+                .args(&args)
+                .spawn()
+                .map_err(|e| format!("Không chạy được QEMU: {e}"))?;
+            running_map.insert(phone.id.clone(), child.id());
+        } else if status.iso_ready {
+            if !status.qemu_img_path.is_empty() {
+                qemu_runner::create_qcow2_disk(Path::new(&status.qemu_img_path), &overlay, None)?;
+            }
+            let args = qemu_runner::build_qemu_iso_launch_args(
+                Path::new(&status.iso_path),
+                &overlay,
+                adb_port,
+                &phone.preset,
+                "a6:e8:d2:7e:b0:f4",
+                &format!("{} [QEMU]", phone.name),
+            );
+            let child = std::process::Command::new(&status.qemu_path)
+                .args(&args)
+                .spawn()
+                .map_err(|e| format!("Không chạy được QEMU ISO: {e}"))?;
+            running_map.insert(phone.id.clone(), child.id());
+        } else {
+            return Err(format!(
+                "QEMU đã sẵn sàng nhưng chưa có file ảnh Android (ISO BlissOS hoặc rootfs.img) trong '{}'. Vào tab 'Môi trường QEMU / VM' để nạp file ISO hoặc chọn động cơ QEMU-AVD.",
+                status.vm_pack_dir
+            ));
         }
-        let args = qemu_runner::build_qemu_launch_args(
-            &pack_dir,
-            &phone_dir,
-            6300,
-            30100,
-            &phone.preset,
-            "AH8812009911",
-            "a6:e8:d2:7e:b0:f4",
-        );
-        let child = adb::hidden_command(&PathBuf::from(&status.qemu_path))
-            .args(&args)
-            .spawn()
-            .map_err(|e| format!("Không chạy được QEMU: {e}"))?;
-        running_map.insert(phone.id.clone(), child.id());
-        if phone.adb_serial.is_empty() {
-            set_phone_serial(conn, &phone.id, "127.0.0.1:6300")?;
-        }
+
+        let serial = format!("127.0.0.1:{adb_port}");
+        set_phone_serial(conn, &phone.id, &serial)?;
+        phone.adb_serial = serial;
         set_phone_state(conn, &phone.id, "booting")?;
         return Ok(());
     } else if phone.runtime == "avd" {
         if phone.adb_serial.trim().is_empty() || !phone.adb_serial.starts_with("ah_") {
-            let avd_name = create_isolated_avd(&phone.id, &phone.preset)?;
+            let avd_name = create_isolated_avd(&phone.id, &phone.preset, &phone.platform)?;
             set_phone_serial(conn, &phone.id, &avd_name)?;
             phone.adb_serial = avd_name;
         }

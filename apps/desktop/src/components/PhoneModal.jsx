@@ -7,6 +7,7 @@ export default function PhoneModal({
   presets,
   proxies,
   apps,
+  vmStatus,
   onClose,
   onSaveCreate,
   onSaveEdit,
@@ -30,6 +31,9 @@ export default function PhoneModal({
     runtime: initialPhone?.runtime || 'avd',
     adb_serial: initialPhone?.adb_serial || '',
     preset: initialPhone?.preset || 'poco-f6',
+    platform: initialPhone?.platform || 'android-35',
+    arm_mode: initialPhone?.arm_mode || 'ndk-arm64',
+    uptime_days: initialPhone?.uptime_days ?? (10 + Math.floor(Math.random() * 21)),
     country: initialPhone?.country || 'JP',
     locale: initialPhone?.locale || 'ja-JP',
     timezone: initialPhone?.timezone || 'Asia/Tokyo',
@@ -68,6 +72,7 @@ export default function PhoneModal({
       tags: JSON.stringify(tagsArr),
       gps_lat: Number(form.gps_lat) || 35.6762,
       gps_lon: Number(form.gps_lon) || 139.6503,
+      uptime_days: Math.max(10, Math.min(30, Number(form.uptime_days) || 18)),
     };
     if (mode === 'create') {
       await onSaveCreate(payload);
@@ -173,9 +178,11 @@ export default function PhoneModal({
                   onChange={(e) => setForm({ ...form, runtime: e.target.value })}
                   className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm disabled:opacity-60"
                 >
-                  <option value="avd">Máy ảo độc lập (AVD + scrcpy + resetprop — Khuyên dùng)</option>
+                  <option value="avd">QEMU-AVD WHPX (scrcpy + resetprop + ARM64 — Sẵn sàng)</option>
                   <option value="adb">Máy thật / ADB có sẵn</option>
-                  <option value="qemu-redroid">QEMU + Redroid WHPX (Cần gói vm-pack)</option>
+                  <option value="qemu-redroid">
+                    QEMU Standalone WHPX ({vmStatus?.qemu_ready && (vmStatus?.iso_ready || vmStatus?.rootfs_ready) ? 'Sẵn sàng' : 'Cần nạp ISO trong tab VM'})
+                  </option>
                 </select>
               </div>
               {form.runtime === 'adb' && (
@@ -203,7 +210,55 @@ export default function PhoneModal({
           )}
 
           {tab === 'hardware' && (
-            <div className="space-y-3">
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-slate-400 mb-1">Bộ dịch ARM (Native Bridge)</label>
+                  <select
+                    value={form.arm_mode}
+                    onChange={(e) => setForm({ ...form, arm_mode: e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800"
+                  >
+                    <option value="ndk-arm64">ARM64 — libndk_translation (Khuyên dùng)</option>
+                    <option value="houdini-arm32-64">ARM64 + ARM32 — Houdini / QEMU</option>
+                    <option value="x86-only">x86_64 thuần (Tắt dịch ARM)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1">Phiên bản Android</label>
+                  <select
+                    value={form.platform}
+                    disabled={mode === 'edit'}
+                    onChange={(e) => setForm({ ...form, platform: e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 disabled:opacity-60"
+                  >
+                    <option value="android-35">Android 15 (Google APIs • Root + Resetprop)</option>
+                    <option value="android-37.0">Android 16/17 (Google Play Store)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1">Uptime thiết bị (10–30 ngày)</label>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="number"
+                      min={10}
+                      max={30}
+                      value={form.uptime_days}
+                      onChange={(e) => setForm({ ...form, uptime_days: e.target.value })}
+                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setForm({ ...form, uptime_days: 10 + Math.floor(Math.random() * 21) })}
+                      className="px-2.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-400 shrink-0"
+                      title="Random 10–30 ngày"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+
               <label className="block text-slate-400">Chọn khuôn mẫu thiết bị (Preset)</label>
               <div className="grid grid-cols-1 gap-2.5">
                 {presets.map((ps) => (

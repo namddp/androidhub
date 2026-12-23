@@ -162,6 +162,7 @@ export default function App() {
       const created = await invoke('phone_create', {
         name: payload.name.trim() || `POCO-F6-${phones.length + 1}`,
         preset: payload.preset,
+        platform: payload.platform,
         runtime: payload.runtime,
         adbSerial: payload.runtime === 'adb' ? payload.adb_serial.trim() : '',
         country: payload.country,
@@ -169,6 +170,8 @@ export default function App() {
         folder: payload.folder,
         tags: payload.tags,
         notes: payload.notes,
+        armMode: payload.arm_mode,
+        uptimeDays: payload.uptime_days,
       });
       setModalState(null);
       if (payload.autoStart) {
@@ -202,6 +205,8 @@ export default function App() {
           notes: payload.notes,
           gps_lat: payload.gps_lat,
           gps_lon: payload.gps_lon,
+          arm_mode: payload.arm_mode,
+          uptime_days: payload.uptime_days,
         },
       });
       setModalState(null);
@@ -886,7 +891,28 @@ export default function App() {
 
         {tab === 'vm' && vmStatus && (
           <div className="max-w-3xl space-y-4">
-            <h2 className="text-xl font-semibold">Môi trường Ảo hóa QEMU + Redroid (WHPX)</h2>
+            <div className="flex items-center justify-between">
+              <h2 className="text-xl font-semibold">Môi trường Ảo hóa QEMU + ARM (WHPX)</h2>
+              <button
+                onClick={async () => {
+                  const sel = await openDialog({
+                    multiple: false,
+                    filters: [{ name: 'Android ISO (BlissOS / Android-x86)', extensions: ['iso'] }],
+                  });
+                  if (!sel || typeof sel !== 'string') return;
+                  try {
+                    const dst = await invoke('vm_import_iso', { isoPath: sel });
+                    notify('success', `Đã nạp file ISO vào: ${dst}`);
+                    await loadAll();
+                  } catch (err) {
+                    notify('error', String(err));
+                  }
+                }}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white"
+              >
+                <Plus className="w-3.5 h-3.5" /> Nạp file ISO Android-x86 / BlissOS
+              </button>
+            </div>
             <div className="p-5 rounded-xl border border-slate-800 bg-slate-900/60 space-y-3 text-xs">
               <div className="text-slate-300">
                 Thư mục gói VM ưu tiên (ổ lưu trữ chính):{' '}
@@ -897,9 +923,9 @@ export default function App() {
                   ['QEMU (qemu-system-x86_64.exe)', vmStatus.qemu_ready],
                   ['sing-box Proxy Engine', vmStatus.singbox_ready],
                   ['scrcpy Display Engine', vmStatus.scrcpy_ready],
-                  ['Linux Kernel (bzImage)', vmStatus.kernel_ready],
-                  ['Initramfs (initrd.img)', vmStatus.initrd_ready],
-                  ['Android RootFS (rootfs.img)', vmStatus.rootfs_ready],
+                  ['Magisk resetprop (Spoof + ARM)', vmStatus.resetprop_ready],
+                  ['Android ISO (BlissOS / Android-x86)', vmStatus.iso_ready],
+                  ['Redroid Kernel + RootFS', vmStatus.kernel_ready && vmStatus.rootfs_ready],
                 ].map(([label, ok]) => (
                   <div key={label} className="flex items-center justify-between p-3 rounded-lg bg-slate-950 border border-slate-800">
                     <span>{label}</span>
@@ -908,6 +934,9 @@ export default function App() {
                     </span>
                   </div>
                 ))}
+              </div>
+              <div className="text-slate-400 pt-2 border-t border-slate-800">
+                💡 Động cơ <b>QEMU-AVD WHPX</b> (chạy lõi QEMU + ARM64 <code>libndk_translation</code> + <code>scrcpy</code> + <code>resetprop</code> + fake <code>/proc/cpuinfo</code> &amp; <code>/proc/uptime</code> 10–30 ngày) luôn sẵn sàng chạy ngay 100%. Nếu muốn dùng thêm <b>QEMU Standalone</b>, bạn chỉ cần tải ISO BlissOS 17 (Android 14) rồi bấm <b>Nạp file ISO</b> ở trên.
               </div>
             </div>
           </div>
@@ -1010,6 +1039,7 @@ export default function App() {
           presets={presets}
           proxies={proxies}
           apps={apps}
+          vmStatus={vmStatus}
           onClose={() => setModalState(null)}
           onSaveCreate={handleSaveCreatePhone}
           onSaveEdit={handleSaveEditPhone}

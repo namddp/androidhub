@@ -78,6 +78,8 @@ pub fn open_and_migrate(path: &Path) -> Result<Connection> {
             gps_lon REAL DEFAULT 139.6503,
             sim_json TEXT DEFAULT '{}',
             proxy_rotation TEXT DEFAULT '[]',
+            arm_mode TEXT DEFAULT 'ndk-arm64',
+            uptime_days INTEGER DEFAULT 18,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
@@ -129,6 +131,8 @@ pub fn open_and_migrate(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "phones", "gps_lon", "REAL DEFAULT 139.6503")?;
     ensure_column(&conn, "phones", "sim_json", "TEXT DEFAULT '{}'")?;
     ensure_column(&conn, "phones", "proxy_rotation", "TEXT DEFAULT '[]'")?;
+    ensure_column(&conn, "phones", "arm_mode", "TEXT DEFAULT 'ndk-arm64'")?;
+    ensure_column(&conn, "phones", "uptime_days", "INTEGER DEFAULT 18")?;
     ensure_column(&conn, "proxies", "lat", "REAL DEFAULT 0.0")?;
     ensure_column(&conn, "proxies", "lon", "REAL DEFAULT 0.0")?;
 

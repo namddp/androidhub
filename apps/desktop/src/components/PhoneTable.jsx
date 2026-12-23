@@ -281,9 +281,14 @@ export default function PhoneTable({
                       </div>
                     </td>
                     <td className="p-3">
-                      <div className="text-slate-200 font-medium">{p.preset}</div>
+                      <div className="text-slate-200 font-medium flex items-center gap-1.5">
+                        {p.preset}
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300">
+                          {p.arm_mode || 'ndk-arm64'}
+                        </span>
+                      </div>
                       <div className="text-[11px] font-mono text-slate-500">
-                        {p.runtime.toUpperCase()} • {p.adb_serial || 'auto'}
+                        {p.runtime.toUpperCase()} • {p.adb_serial || 'auto'} • {p.uptime_days || 18}d
                       </div>
                     </td>
                     <td className="p-3">

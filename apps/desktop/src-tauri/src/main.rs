@@ -77,6 +77,7 @@ fn phone_create(
     state: State<AppState>,
     name: String,
     preset: Option<String>,
+    platform: Option<String>,
     runtime: Option<String>,
     adb_serial: Option<String>,
     country: Option<String>,
@@ -84,9 +85,12 @@ fn phone_create(
     folder: Option<String>,
     tags: Option<String>,
     notes: Option<String>,
+    arm_mode: Option<String>,
+    uptime_days: Option<i64>,
 ) -> Result<phones::PhoneProfile, String> {
     let preset_val = preset.as_deref().unwrap_or("poco-f6");
     let runtime_val = runtime.as_deref().unwrap_or("avd");
+    let platform_val = platform.as_deref().unwrap_or("android-35");
     let mut created = {
         let conn = state.db.lock().unwrap();
         let p = phones::create_phone(
@@ -104,6 +108,7 @@ fn phone_create(
             phones::PhoneUpdateMeta {
                 name: None,
                 preset: None,
+                platform: Some(platform_val.to_string()),
                 country: None,
                 locale: None,
                 timezone: None,
@@ -114,12 +119,14 @@ fn phone_create(
                 notes,
                 gps_lat: None,
                 gps_lon: None,
+                arm_mode,
+                uptime_days,
             },
         )?
     };
 
     if runtime_val == "avd" && created.adb_serial.trim().is_empty() {
-        let avd_name = phones::create_isolated_avd(&created.id, preset_val)?;
+        let avd_name = phones::create_isolated_avd(&created.id, preset_val, &created.platform)?;
         let conn = state.db.lock().unwrap();
         phones::set_phone_serial(&conn, &created.id, &avd_name)?;
         created.adb_serial = avd_name;
@@ -290,6 +297,7 @@ fn phone_set_gps(state: State<AppState>, id: String, lat: f64, lon: f64) -> Resu
             phones::PhoneUpdateMeta {
                 name: None,
                 preset: None,
+                platform: None,
                 country: None,
                 locale: None,
                 timezone: None,
@@ -300,6 +308,8 @@ fn phone_set_gps(state: State<AppState>, id: String, lat: f64, lon: f64) -> Resu
                 notes: None,
                 gps_lat: Some(lat),
                 gps_lon: Some(lon),
+                arm_mode: None,
+                uptime_days: None,
             },
         )?;
         adb::resolve_online_serial(&phone.runtime, &phone.adb_serial).ok()
@@ -355,6 +365,7 @@ fn phone_follow_network(state: State<AppState>, id: String) -> Result<phones::Ph
             phones::PhoneUpdateMeta {
                 name: None,
                 preset: None,
+                platform: None,
                 country: Some(country),
                 locale: Some(def_loc.into()),
                 timezone: Some(tz.clone()),
@@ -365,6 +376,8 @@ fn phone_follow_network(state: State<AppState>, id: String) -> Result<phones::Ph
                 notes: None,
                 gps_lat: Some(lat),
                 gps_lon: Some(lon),
+                arm_mode: None,
+                uptime_days: None,
             },
         )?
     } else {
@@ -581,6 +594,20 @@ fn vm_environment_status() -> qemu_runner::VmEnvironmentStatus {
 }
 
 #[tauri::command]
+fn vm_import_iso(iso_path: String) -> Result<String, String> {
+    let src = std::path::Path::new(&iso_path);
+    if !src.exists() {
+        return Err("Không tìm thấy file ISO.".into());
+    }
+    let pack_dir = qemu_runner::preferred_vm_pack_dir();
+    std::fs::create_dir_all(&pack_dir).map_err(|e| e.to_string())?;
+    let name = src.file_name().and_then(|s| s.to_str()).unwrap_or("android.iso");
+    let dest = pack_dir.join(name);
+    std::fs::copy(src, &dest).map_err(|e| format!("Không chép được file ISO: {e}"))?;
+    Ok(dest.to_string_lossy().to_string())
+}
+
+#[tauri::command]
 fn api_settings(state: State<AppState>) -> Result<Value, String> {
     let conn = state.db.lock().unwrap();
     let token = db::get_api_token(&conn).map_err(|e| e.to_string())?;
@@ -660,6 +687,7 @@ fn main() {
             proxy_delete,
             proxy_check,
             vm_environment_status,
+            vm_import_iso,
             api_settings,
             regenerate_token,
             open_data_folder,

@@ -328,6 +328,44 @@ fn apply_identity_with_resetprop(data_root: &PathBuf, serial: &str, phone: &phon
     lines.push(format!("$RP gsm.operator.numeric '{mcc}{mnc}'"));
     lines.push(format!("$RP gsm.sim.operator.iso-country '{iso}'"));
     lines.push(format!("$RP gsm.operator.iso-country '{iso}'"));
+    if phone.arm_mode == "x86-only" {
+        lines.push("$RP ro.enable.native.bridge.exec '0'".to_string());
+    } else {
+        lines.push("$RP ro.enable.native.bridge.exec '1'".to_string());
+    }
+
+    // Fake 8-core ARMv8 /proc/cpuinfo matching Snapdragon preset
+    let cpu_part = match phone.preset.as_str() {
+        "poco-f6" => "0xd80",
+        "lab-d" => "0xd4e",
+        _ => "0xd05",
+    };
+    lines.push("cat << 'EOF_CPU' > /data/local/tmp/fake_cpuinfo".to_string());
+    for core in 0..8 {
+        lines.push(format!("processor\t: {core}"));
+        lines.push("BogoMIPS\t: 38.40".to_string());
+        lines.push("Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 asimdfhm dit uscat ilrcpc flagm ssbs sb paca pacg dcpodp flagm2 frint i8mm bf16 dgh bti ecv afp".to_string());
+        lines.push("CPU implementer\t: 0x41".to_string());
+        lines.push("CPU architecture: 8".to_string());
+        lines.push("CPU variant\t: 0x0".to_string());
+        lines.push(format!("CPU part\t: {cpu_part}"));
+        lines.push("CPU revision\t: 1".to_string());
+        lines.push(String::new());
+    }
+    lines.push("EOF_CPU".to_string());
+    lines.push("chmod 444 /data/local/tmp/fake_cpuinfo".to_string());
+    lines.push("mount -o bind /data/local/tmp/fake_cpuinfo /proc/cpuinfo 2>/dev/null || true".to_string());
+
+    // Fake /proc/uptime random 10..30 days (with realistic hour/min offset + live ticker)
+    let days = phone.uptime_days.clamp(10, 30) as u64;
+    let extra_secs = ((phone.id.bytes().next().unwrap_or(5) as u64) * 1931) % 86400;
+    let base_uptime_secs = days * 86400 + extra_secs;
+    let boot_epoch = chrono::Utc::now().timestamp().saturating_sub(base_uptime_secs as i64);
+    lines.push(format!("$RP persist.sys.boot.reason.history 'reboot,ota,{boot_epoch}'"));
+    lines.push(format!("echo '{base_uptime_secs}.42 {}.68' > /data/local/tmp/fake_uptime", base_uptime_secs * 4));
+    lines.push("chmod 444 /data/local/tmp/fake_uptime".to_string());
+    lines.push("mount -o bind /data/local/tmp/fake_uptime /proc/uptime 2>/dev/null || true".to_string());
+
     lines.push(format!("settings put global device_name '{}'", p.display_name));
 
     let local_script = data_root.join("phones").join(&phone.id).join("apply_identity.sh");

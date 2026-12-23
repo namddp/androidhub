@@ -101,6 +101,8 @@ mod tests {
 
         let phone = phones::create_phone(&conn, "Test POCO", "poco-f6", "avd", "ah_test1", "JP", "")
             .expect("create phone");
+        assert!((10..=30).contains(&phone.uptime_days));
+        assert_eq!(phone.arm_mode, "ndk-arm64");
         let id_info = phones::generate_phone_identity(&conn, &tmp, &phone).expect("gen identity");
         assert!(id_info.get("imei").is_some());
 
@@ -110,6 +112,7 @@ mod tests {
             phones::PhoneUpdateMeta {
                 name: Some("POCO Updated".into()),
                 preset: None,
+                platform: None,
                 country: Some("VN".into()),
                 locale: None,
                 timezone: None,
@@ -120,11 +123,14 @@ mod tests {
                 notes: Some("test note".into()),
                 gps_lat: Some(21.0278),
                 gps_lon: Some(105.8342),
+                arm_mode: Some("ndk-arm64".into()),
+                uptime_days: Some(24),
             },
         )
         .expect("update meta");
         assert_eq!(updated.name, "POCO Updated");
         assert_eq!(updated.folder, "tiktok-vn");
+        assert_eq!(updated.uptime_days, 24);
 
         assert_eq!(phones::list_phones(&conn).unwrap().len(), 1);
         phones::delete_phone(&conn, &phone.id).unwrap();
