@@ -1,6 +1,16 @@
 use rand::Rng;
 use rusqlite::{params, Connection, Result};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub id: i64,
+    pub level: String,
+    pub source: String,
+    pub message: String,
+    pub created_at: String,
+}
 
 pub fn open_and_migrate(path: &Path) -> Result<Connection> {
     let conn = Connection::open(path)?;
@@ -203,4 +213,59 @@ pub fn regenerate_api_token(conn: &Connection) -> Result<String> {
         params![token],
     )?;
     Ok(token)
+}
+
+pub fn get_setting(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0))
+        .ok()
+}
+
+pub fn set_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+pub fn log_event(conn: &Connection, level: &str, source: &str, message: &str) {
+    let now = chrono::Utc::now().to_rfc3339();
+    let _ = conn.execute(
+        "INSERT INTO logs (level, source, message, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![level, source, message, now],
+    );
+    let _ = conn.execute(
+        "DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT 2000)",
+        [],
+    );
+}
+
+pub fn list_logs(conn: &Connection, limit: usize) -> std::result::Result<Vec<LogEntry>, String> {
+    let lim = limit.clamp(1, 500) as i64;
+    let mut stmt = conn
+        .prepare("SELECT id, level, source, message, created_at FROM logs ORDER BY id DESC LIMIT ?1")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![lim], |row| {
+            Ok(LogEntry {
+                id: row.get(0)?,
+                level: row.get(1)?,
+                source: row.get(2)?,
+                message: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r.map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+pub fn clear_logs(conn: &Connection) -> std::result::Result<(), String> {
+    conn.execute("DELETE FROM logs", [])
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }

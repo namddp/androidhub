@@ -1,9 +1,12 @@
-use crate::adb;
+use crate::{adb, phone_runtime};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,6 +20,17 @@ pub struct BrowserProfile {
     pub window_hidden: bool,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileAutomationInfo {
+    pub ok: bool,
+    pub profile_id: String,
+    pub cdp_port: u16,
+    pub http_endpoint: String,
+    pub ws_endpoint: String,
+    pub browser: String,
+    pub window_hidden: bool,
 }
 
 pub fn list_profiles(conn: &Connection) -> Result<Vec<BrowserProfile>, String> {
@@ -87,6 +101,17 @@ pub fn set_profile_state(conn: &Connection, id: &str, state: &str) -> Result<(),
     Ok(())
 }
 
+pub fn set_profile_hidden(conn: &Connection, id: &str, hidden: bool) -> Result<(), String> {
+    let now = chrono::Utc::now().to_rfc3339();
+    let flag: i32 = if hidden { 1 } else { 0 };
+    conn.execute(
+        "UPDATE profiles SET window_hidden = ?1, updated_at = ?2 WHERE id = ?3",
+        params![flag, now, id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub fn delete_profile(conn: &Connection, id: &str) -> Result<(), String> {
     conn.execute("UPDATE profiles SET deleted = 1 WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
@@ -114,16 +139,23 @@ pub fn start_profile_process(
     data_root: &Path,
     conn: &Connection,
     running_map: &mut HashMap<String, u32>,
-) -> Result<(), String> {
+    running_cdp: &mut HashMap<String, u16>,
+) -> Result<u16, String> {
     let browser = find_browser_exe()
         .ok_or_else(|| "Không tìm thấy Chrome hoặc Edge trên máy.".to_string())?;
     let user_data = data_root.join("profiles").join(&profile.id);
     std::fs::create_dir_all(&user_data).map_err(|e| e.to_string())?;
 
+    let cdp_port = phone_runtime::pick_free_port(9222);
     let mut cmd = std::process::Command::new(browser);
     cmd.arg(format!("--user-data-dir={}", user_data.display()))
+        .arg(format!("--remote-debugging-port={cdp_port}"))
+        .arg("--remote-allow-origins=*")
         .arg("--no-first-run")
         .arg("--no-default-browser-check");
+    if profile.window_hidden {
+        cmd.arg("--headless=new");
+    }
     if !profile.proxy.trim().is_empty() {
         cmd.arg(format!("--proxy-server={}", profile.proxy.trim()));
     }
@@ -131,18 +163,111 @@ pub fn start_profile_process(
         .spawn()
         .map_err(|e| format!("Không mở được trình duyệt: {e}"))?;
     running_map.insert(profile.id.clone(), child.id());
-    set_profile_state(conn, &profile.id, "running")
+    running_cdp.insert(profile.id.clone(), cdp_port);
+    set_profile_state(conn, &profile.id, "running")?;
+    Ok(cdp_port)
 }
 
 pub fn stop_profile_process(
     id: &str,
     conn: &Connection,
     running_map: &mut HashMap<String, u32>,
+    running_cdp: &mut HashMap<String, u16>,
 ) -> Result<(), String> {
     if let Some(pid) = running_map.remove(id) {
         adb::kill_pid(pid);
     }
+    running_cdp.remove(id);
     set_profile_state(conn, id, "stopped")
+}
+
+pub fn get_profile_automation(
+    profile_id: &str,
+    cdp_port: u16,
+    window_hidden: bool,
+) -> Result<ProfileAutomationInfo, String> {
+    let addr = format!("127.0.0.1:{cdp_port}");
+    let mut ws_endpoint = String::new();
+    let mut browser = String::new();
+
+    for _ in 0..5 {
+        if let Ok(mut stream) = TcpStream::connect_timeout(
+            &addr.parse().map_err(|_| "Port CDP không hợp lệ".to_string())?,
+            Duration::from_millis(800),
+        ) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let req = format!(
+                "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{cdp_port}\r\nConnection: close\r\n\r\n"
+            );
+            if stream.write_all(req.as_bytes()).is_ok() {
+                let mut buf = String::new();
+                let _ = stream.read_to_string(&mut buf);
+                if let Some((_, body)) = buf.split_once("\r\n\r\n") {
+                    if let Ok(v) = serde_json::from_str::<Value>(body.trim()) {
+                        ws_endpoint = v["webSocketDebuggerUrl"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_string();
+                        browser = v["Browser"].as_str().unwrap_or("Chromium").to_string();
+                        if !ws_endpoint.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(350));
+    }
+
+    Ok(ProfileAutomationInfo {
+        ok: !ws_endpoint.is_empty(),
+        profile_id: profile_id.to_string(),
+        cdp_port,
+        http_endpoint: format!("http://127.0.0.1:{cdp_port}"),
+        ws_endpoint,
+        browser,
+        window_hidden,
+    })
+}
+
+pub fn copy_profile_cookies(
+    data_root: &Path,
+    src_id: &str,
+    dst_id: &str,
+) -> Result<usize, String> {
+    if src_id == dst_id {
+        return Err("Hồ sơ nguồn và đích không thể trùng nhau.".into());
+    }
+    let src_root = data_root.join("profiles").join(src_id);
+    let dst_root = data_root.join("profiles").join(dst_id);
+    if !src_root.exists() {
+        return Err("Thư mục hồ sơ nguồn chưa có dữ liệu.".into());
+    }
+    std::fs::create_dir_all(&dst_root).map_err(|e| e.to_string())?;
+
+    let rel_candidates = [
+        "Default/Network/Cookies",
+        "Default/Network/Cookies-journal",
+        "Default/Cookies",
+        "Local State",
+    ];
+    let mut copied = 0usize;
+    for rel in rel_candidates {
+        let s = src_root.join(rel);
+        if s.exists() {
+            let d = dst_root.join(rel);
+            if let Some(p) = d.parent() {
+                let _ = std::fs::create_dir_all(p);
+            }
+            if std::fs::copy(&s, &d).is_ok() {
+                copied += 1;
+            }
+        }
+    }
+    if copied == 0 {
+        return Err("Không tìm thấy file Cookies trong hồ sơ nguồn (hãy mở hồ sơ ít nhất 1 lần).".into());
+    }
+    Ok(copied)
 }
 
 pub fn backup_profile_zip(conn: &Connection, data_root: &Path, id: &str) -> Result<String, String> {

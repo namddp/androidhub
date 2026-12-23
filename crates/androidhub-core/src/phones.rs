@@ -29,6 +29,7 @@ pub struct PhoneProfile {
     pub gps_lat: f64,
     pub gps_lon: f64,
     pub sim_json: String,
+    pub proxy_rotation: String,
     pub arm_mode: String,
     pub uptime_days: i64,
     pub created_at: String,
@@ -45,7 +46,7 @@ pub struct PhonePreset {
     pub soc: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct PhoneUpdateMeta {
     pub name: Option<String>,
     pub preset: Option<String>,
@@ -55,6 +56,7 @@ pub struct PhoneUpdateMeta {
     pub timezone: Option<String>,
     pub carrier: Option<String>,
     pub proxy: Option<String>,
+    pub proxy_rotation: Option<String>,
     pub folder: Option<String>,
     pub tags: Option<String>,
     pub notes: Option<String>,
@@ -94,10 +96,36 @@ pub fn list_presets() -> Vec<PhonePreset> {
 }
 
 pub fn country_defaults(country: &str) -> (&'static str, &'static str, &'static str, f64, f64) {
-    match country {
+    match country.to_uppercase().as_str() {
         "US" => ("en-US", "America/New_York", "T-Mobile", 40.7128, -74.0060),
         "VN" => ("vi-VN", "Asia/Ho_Chi_Minh", "Viettel", 21.0278, 105.8342),
+        "KR" => ("ko-KR", "Asia/Seoul", "SKTelecom", 37.5665, 126.9780),
+        "SG" => ("en-SG", "Asia/Singapore", "Singtel", 1.3521, 103.8198),
+        "GB" | "UK" => ("en-GB", "Europe/London", "EE", 51.5074, -0.1278),
+        "DE" => ("de-DE", "Europe/Berlin", "Telekom.de", 52.5200, 13.4050),
+        "FR" => ("fr-FR", "Europe/Paris", "Orange F", 48.8566, 2.3522),
+        "TH" => ("th-TH", "Asia/Bangkok", "AIS", 13.7563, 100.5018),
+        "ID" => ("id-ID", "Asia/Jakarta", "Telkomsel", -6.2088, 106.8456),
+        "AU" => ("en-AU", "Australia/Sydney", "Telstra", -33.8688, 151.2093),
+        "CA" => ("en-CA", "America/Toronto", "Rogers", 43.6532, -79.3832),
         _ => ("ja-JP", "Asia/Tokyo", "NTT DOCOMO", 35.6762, 139.6503),
+    }
+}
+
+pub fn country_sim_meta(country: &str) -> (&'static str, &'static str, &'static str) {
+    match country.to_uppercase().as_str() {
+        "US" => ("310", "260", "+1"),
+        "VN" => ("452", "04", "+84"),
+        "KR" => ("450", "05", "+82"),
+        "SG" => ("525", "01", "+65"),
+        "GB" | "UK" => ("234", "30", "+44"),
+        "DE" => ("262", "01", "+49"),
+        "FR" => ("208", "01", "+33"),
+        "TH" => ("520", "03", "+66"),
+        "ID" => ("510", "10", "+62"),
+        "AU" => ("505", "01", "+61"),
+        "CA" => ("302", "720", "+1"),
+        _ => ("440", "10", "+81"),
     }
 }
 
@@ -109,7 +137,7 @@ pub fn random_uptime_days() -> i64 {
 pub fn list_phones(conn: &Connection) -> Result<Vec<PhoneProfile>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, name, preset, platform, runtime, adb_serial, country, locale, timezone, carrier, proxy, state, muted, rest_mode, folder, tags, notes, gps_lat, gps_lon, sim_json, arm_mode, uptime_days, created_at, updated_at
+            "SELECT id, name, preset, platform, runtime, adb_serial, country, locale, timezone, carrier, proxy, state, muted, rest_mode, folder, tags, notes, gps_lat, gps_lon, sim_json, proxy_rotation, arm_mode, uptime_days, created_at, updated_at
              FROM phones WHERE deleted = 0 ORDER BY updated_at DESC",
         )
         .map_err(|e| e.to_string())?;
@@ -136,10 +164,11 @@ pub fn list_phones(conn: &Connection) -> Result<Vec<PhoneProfile>, String> {
                 gps_lat: row.get::<_, f64>(17).unwrap_or(35.6762),
                 gps_lon: row.get::<_, f64>(18).unwrap_or(139.6503),
                 sim_json: row.get::<_, String>(19).unwrap_or_else(|_| "{}".into()),
-                arm_mode: row.get::<_, String>(20).unwrap_or_else(|_| "ndk-arm64".into()),
-                uptime_days: row.get::<_, i64>(21).unwrap_or(18),
-                created_at: row.get(22)?,
-                updated_at: row.get(23)?,
+                proxy_rotation: row.get::<_, String>(20).unwrap_or_else(|_| "[]".into()),
+                arm_mode: row.get::<_, String>(21).unwrap_or_else(|_| "ndk-arm64".into()),
+                uptime_days: row.get::<_, i64>(22).unwrap_or(18),
+                created_at: row.get(23)?,
+                updated_at: row.get(24)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -198,6 +227,7 @@ pub fn create_phone(
         gps_lat: lat,
         gps_lon: lon,
         sim_json: "{}".to_string(),
+        proxy_rotation: "[]".to_string(),
         arm_mode: "ndk-arm64".to_string(),
         uptime_days,
         created_at: now.clone(),
@@ -219,6 +249,7 @@ pub fn update_phone_meta(conn: &Connection, id: &str, meta: PhoneUpdateMeta) -> 
     let timezone = meta.timezone.unwrap_or(current.timezone);
     let carrier = meta.carrier.unwrap_or(current.carrier);
     let proxy = meta.proxy.unwrap_or(current.proxy);
+    let proxy_rotation = meta.proxy_rotation.unwrap_or(current.proxy_rotation);
     let folder = meta.folder.unwrap_or(current.folder);
     let tags = meta.tags.unwrap_or(current.tags);
     let notes = meta.notes.unwrap_or(current.notes);
@@ -229,8 +260,8 @@ pub fn update_phone_meta(conn: &Connection, id: &str, meta: PhoneUpdateMeta) -> 
     let now = chrono::Utc::now().to_rfc3339();
 
     conn.execute(
-        "UPDATE phones SET name=?1, preset=?2, platform=?3, country=?4, locale=?5, timezone=?6, carrier=?7, proxy=?8, folder=?9, tags=?10, notes=?11, gps_lat=?12, gps_lon=?13, arm_mode=?14, uptime_days=?15, updated_at=?16 WHERE id=?17",
-        params![name, preset, platform, country, locale, timezone, carrier, proxy, folder, tags, notes, gps_lat, gps_lon, arm_mode, uptime_days, now, id],
+        "UPDATE phones SET name=?1, preset=?2, platform=?3, country=?4, locale=?5, timezone=?6, carrier=?7, proxy=?8, proxy_rotation=?9, folder=?10, tags=?11, notes=?12, gps_lat=?13, gps_lon=?14, arm_mode=?15, uptime_days=?16, updated_at=?17 WHERE id=?18",
+        params![name, preset, platform, country, locale, timezone, carrier, proxy, proxy_rotation, folder, tags, notes, gps_lat, gps_lon, arm_mode, uptime_days, now, id],
     )
     .map_err(|e| e.to_string())?;
 
@@ -284,13 +315,17 @@ pub fn generate_phone_identity(conn: &Connection, data_root: &Path, phone: &Phon
         rng.random::<u8>()
     );
     let imei = format!("35{:013}", rng.random_range(100_000_000_000_0u64..999_999_999_999_9u64));
-    let (mcc, mnc, prefix) = match phone.country.as_str() {
-        "US" => ("310", "260", "+1"),
-        "VN" => ("452", "04", "+84"),
-        _ => ("440", "10", "+81"),
-    };
-    let imsi = format!("{mcc}{mnc}{:010}", rng.random_range(1_000_000_000u64..9_999_999_999u64));
-    let iccid = format!("89{mcc}{mnc}{:012}", rng.random_range(100_000_000_000u64..999_999_999_999u64));
+    let (mcc, mnc, prefix) = country_sim_meta(&phone.country);
+    let imsi_tail_len = 15usize.saturating_sub(mcc.len() + mnc.len());
+    let imsi_tail: String = (0..imsi_tail_len)
+        .map(|_| (b'0' + rng.random_range(0..10u8)) as char)
+        .collect();
+    let imsi = format!("{mcc}{mnc}{imsi_tail}");
+    let iccid_tail_len = 20usize.saturating_sub(2 + mcc.len() + mnc.len());
+    let iccid_tail: String = (0..iccid_tail_len)
+        .map(|_| (b'0' + rng.random_range(0..10u8)) as char)
+        .collect();
+    let iccid = format!("89{mcc}{mnc}{iccid_tail}");
     let msisdn = format!("{prefix}{:09}", rng.random_range(100_000_000u64..999_999_999u64));
 
     let dir = data_root.join("phones").join(&phone.id);
@@ -331,6 +366,45 @@ pub fn generate_phone_identity(conn: &Connection, data_root: &Path, phone: &Phon
     );
 
     Ok(modem_json)
+}
+
+pub fn ensure_phone_sim_json(conn: &Connection, data_root: &Path, phone: &mut PhoneProfile) {
+    let trimmed = phone.sim_json.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        if let Ok(v) = generate_phone_identity(conn, data_root, phone) {
+            phone.sim_json = serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".into());
+        }
+    }
+}
+
+pub fn rotate_phone_proxy(conn: &Connection, id: &str, select_index: Option<usize>) -> Result<PhoneProfile, String> {
+    let phone = list_phones(conn)?
+        .into_iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| "Không tìm thấy điện thoại".to_string())?;
+    let pool: Vec<String> = serde_json::from_str(&phone.proxy_rotation).unwrap_or_default();
+    if pool.is_empty() {
+        return Err("Chưa có danh sách Proxy xoay cho máy này.".to_string());
+    }
+    let next_idx = match select_index {
+        Some(idx) => idx % pool.len(),
+        None => {
+            let cur_idx = pool.iter().position(|x| x == &phone.proxy);
+            match cur_idx {
+                Some(i) => (i + 1) % pool.len(),
+                None => 0,
+            }
+        }
+    };
+    let next_proxy = pool[next_idx].clone();
+    update_phone_meta(
+        conn,
+        id,
+        PhoneUpdateMeta {
+            proxy: Some(next_proxy),
+            ..Default::default()
+        },
+    )
 }
 
 pub fn create_isolated_avd(phone_id: &str, preset: &str, platform: &str) -> Result<String, String> {
@@ -437,19 +511,34 @@ pub fn remove_isolated_avd(avd_name: &str) {
 
 pub fn start_phone_process(
     phone: &mut PhoneProfile,
+    data_root: &Path,
     conn: &Connection,
     running_map: &mut HashMap<String, u32>,
+    running_modems: &mut HashMap<String, u32>,
 ) -> Result<(), String> {
-    start_phone_process_with_proxy(phone, conn, running_map, None, false)
+    start_phone_process_with_proxy(phone, data_root, conn, running_map, running_modems, None, false)
 }
 
 pub fn start_phone_process_with_proxy(
     phone: &mut PhoneProfile,
+    data_root: &Path,
     conn: &Connection,
     running_map: &mut HashMap<String, u32>,
+    running_modems: &mut HashMap<String, u32>,
     local_proxy_port: Option<u16>,
     headless_scrcpy: bool,
 ) -> Result<(), String> {
+    ensure_phone_sim_json(conn, data_root, phone);
+    let sim: Value = serde_json::from_str(&phone.sim_json).unwrap_or(Value::Null);
+    let dev_serial = sim
+        .get("serial")
+        .and_then(|v| v.as_str())
+        .unwrap_or("AH8812009911");
+    let dev_mac = sim
+        .get("mac")
+        .and_then(|v| v.as_str())
+        .unwrap_or("a6:e8:d2:7e:b0:f4");
+
     if phone.runtime == "qemu-redroid" {
         let status = qemu_runner::inspect_vm_environment();
         if !status.qemu_ready {
@@ -462,21 +551,45 @@ pub fn start_phone_process_with_proxy(
         let phone_dir = pack_dir.join("phones").join(&phone.id);
         let overlay = phone_dir.join("data.qcow2");
         let adb_port = phone_runtime::pick_free_port(6300);
+        let modem_port = phone_runtime::pick_free_port(30100);
+
+        if let Some(old_mpid) = running_modems.remove(&phone.id) {
+            adb::kill_pid(old_mpid);
+        }
+        if let Some(mpid) = qemu_runner::spawn_modem_sim(data_root, &phone.id, modem_port) {
+            running_modems.insert(phone.id.clone(), mpid);
+        }
 
         if status.kernel_ready && status.initrd_ready && status.rootfs_ready {
             let base_data = pack_dir.join("data-template.img");
             if !status.qemu_img_path.is_empty() {
-                let base_opt = if base_data.exists() { Some(base_data.as_path()) } else { None };
+                let base_opt = if base_data.exists() {
+                    Some(base_data.as_path())
+                } else {
+                    None
+                };
                 qemu_runner::create_qcow2_disk(Path::new(&status.qemu_img_path), &overlay, base_opt)?;
             }
-            let args = qemu_runner::build_qemu_launch_args(
+            let luks_path = qemu_runner::default_luks_overlay_path();
+            let luks_pipe = if luks_path.exists() {
+                qemu_runner::get_or_create_luks_passphrase(conn)
+                    .ok()
+                    .and_then(|pass| qemu_runner::spawn_luks_secret_pipe(&pass).ok())
+            } else {
+                None
+            };
+            let uptime_offset = (phone.uptime_days.clamp(10, 30) as u64) * 86400;
+            let args = qemu_runner::build_qemu_launch_args_with_luks(
                 &pack_dir,
                 &phone_dir,
                 adb_port,
-                30100,
+                modem_port,
                 &phone.preset,
-                "AH8812009911",
-                "a6:e8:d2:7e:b0:f4",
+                dev_serial,
+                dev_mac,
+                uptime_offset,
+                if luks_pipe.is_some() { Some(luks_path.as_path()) } else { None },
+                luks_pipe.as_deref(),
             );
             let child = adb::hidden_command(&PathBuf::from(&status.qemu_path))
                 .args(&args)
@@ -492,7 +605,7 @@ pub fn start_phone_process_with_proxy(
                 &overlay,
                 adb_port,
                 &phone.preset,
-                "a6:e8:d2:7e:b0:f4",
+                dev_mac,
                 &format!("{} [QEMU]", phone.name),
             );
             let child = std::process::Command::new(&status.qemu_path)

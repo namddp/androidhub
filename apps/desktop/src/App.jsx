@@ -20,6 +20,12 @@ import {
   LayoutGrid,
   Package,
   Cpu,
+  FileText,
+  Lock,
+  Eye,
+  EyeOff,
+  Cable,
+  Cookie,
 } from 'lucide-react';
 import PhoneTable from './components/PhoneTable';
 import PhoneModal from './components/PhoneModal';
@@ -35,6 +41,7 @@ const I18N = {
     profiles: 'Hồ sơ Trình duyệt',
     proxies: 'Quản lý Proxy',
     vm: 'Môi trường QEMU / VM',
+    logs: 'Nhật ký hệ thống',
     api: 'Local API & MCP',
     docs: 'Tài liệu API',
     openFolder: 'Mở thư mục dữ liệu',
@@ -51,6 +58,7 @@ const I18N = {
     profiles: 'Browser Profiles',
     proxies: 'Proxies',
     vm: 'QEMU / VM Env',
+    logs: 'Audit Logs',
     api: 'Local API & MCP',
     docs: 'API Docs',
     openFolder: 'Open Data Folder',
@@ -73,6 +81,9 @@ export default function App() {
   const [adbDevices, setAdbDevices] = useState([]);
   const [windows, setWindows] = useState([]);
   const [vmStatus, setVmStatus] = useState(null);
+  const [luksInfo, setLuksInfo] = useState(null);
+  const [logs, setLogs] = useState([]);
+  const [cdpMap, setCdpMap] = useState({});
   const [apiInfo, setApiInfo] = useState({ port: 51790, token: '', dataRoot: '', mcpConfig: {} });
   const [toast, setToast] = useState(null);
   const [copiedKey, setCopiedKey] = useState('');
@@ -118,7 +129,7 @@ export default function App() {
 
   const loadAll = async () => {
     try {
-      const [ph, ps, pr, px, ap, apkList, devs, wins, vm] = await Promise.all([
+      const [ph, ps, pr, px, ap, apkList, devs, wins, vm, luks, logRows] = await Promise.all([
         invoke('phones_list'),
         invoke('phone_presets'),
         invoke('profiles_list'),
@@ -128,6 +139,8 @@ export default function App() {
         invoke('adb_devices').catch(() => []),
         invoke('sync_windows').catch(() => []),
         invoke('vm_environment_status').catch(() => null),
+        invoke('vm_luks_status').catch(() => null),
+        invoke('logs_list', { limit: 150 }).catch(() => []),
       ]);
       setPhones(ph);
       setPresets(ps);
@@ -138,6 +151,8 @@ export default function App() {
       setAdbDevices(devs || []);
       setWindows(wins || []);
       setVmStatus(vm);
+      setLuksInfo(luks);
+      setLogs(logRows || []);
     } catch (err) {
       notify('error', String(err));
     }
@@ -167,6 +182,7 @@ export default function App() {
         adbSerial: payload.runtime === 'adb' ? payload.adb_serial.trim() : '',
         country: payload.country,
         proxy: payload.proxy,
+        proxyRotation: payload.proxy_rotation,
         folder: payload.folder,
         tags: payload.tags,
         notes: payload.notes,
@@ -200,6 +216,7 @@ export default function App() {
           timezone: payload.timezone,
           carrier: payload.carrier,
           proxy: payload.proxy,
+          proxy_rotation: payload.proxy_rotation,
           folder: payload.folder,
           tags: payload.tags,
           notes: payload.notes,
@@ -315,6 +332,76 @@ export default function App() {
     } catch (err) {
       notify('error', String(err));
       return null;
+    }
+  };
+
+  const handleApplyIdentityLive = async (id) => {
+    setBusyId(id);
+    try {
+      const serial = await invoke('phone_apply_identity', { id });
+      notify('success', `Đã áp dụng danh tính Android 15 + SIM vào máy đang chạy (${serial}).`);
+      await loadAll();
+    } catch (err) {
+      notify('error', String(err));
+    } finally {
+      setBusyId('');
+    }
+  };
+
+  const handleRotateProxy = async (id) => {
+    try {
+      const updated = await invoke('phone_rotate_proxy', { id });
+      notify('success', `Đã xoay sang Proxy: ${updated.proxy}`);
+      await loadAll();
+      return updated;
+    } catch (err) {
+      notify('error', String(err));
+      return null;
+    }
+  };
+
+  const handleFetchCdp = async (profileId) => {
+    try {
+      const info = await invoke('profile_automation', { id: profileId });
+      setCdpMap((prev) => ({ ...prev, [profileId]: info }));
+      if (info.ws_endpoint) {
+        navigator.clipboard?.writeText(info.ws_endpoint);
+        notify('success', `CDP :${info.cdp_port} — Đã copy ws_endpoint cho Playwright!`);
+      } else {
+        notify('success', `CDP đang chạy tại http://127.0.0.1:${info.cdp_port}`);
+      }
+    } catch (err) {
+      notify('error', String(err));
+    }
+  };
+
+  const handleCopyCookies = async (srcId) => {
+    const others = profiles.filter((p) => p.id !== srcId);
+    if (others.length === 0) {
+      notify('error', 'Cần ít nhất 2 hồ sơ trình duyệt để chép Cookie.');
+      return;
+    }
+    try {
+      const dst = others[0];
+      const n = await invoke('profile_copy_cookies', { srcId, dstId: dst.id });
+      notify('success', `Đã chép ${n} file Cookie sang hồ sơ "${dst.name}".`);
+      await loadAll();
+    } catch (err) {
+      notify('error', String(err));
+    }
+  };
+
+  const handleCreateLuksOverlay = async () => {
+    setBusyId('luks-create');
+    try {
+      const info = await invoke('vm_luks_create', { sizeMb: 64 });
+      setLuksInfo(info);
+      notify('success', `Đã tạo ổ đĩa mã hóa LUKS AES-256-XTS tại ${info.path}`);
+      await loadAll();
+    } catch (err) {
+      notify('error', String(err));
+    } finally {
+      setBusyId('');
     }
   };
 
@@ -514,6 +601,7 @@ export default function App() {
     { id: 'profiles', label: t.profiles, icon: Globe, count: profiles.length },
     { id: 'proxies', label: t.proxies, icon: Shield, count: proxies.length },
     { id: 'vm', label: t.vm, icon: Cpu },
+    { id: 'logs', label: t.logs, icon: FileText, count: logs.length },
     { id: 'api', label: t.api, icon: Terminal },
     { id: 'docs', label: t.docs, icon: BookOpen },
   ];
@@ -727,17 +815,67 @@ export default function App() {
                       <td className="p-3 font-medium text-white">{pr.name}</td>
                       <td className="p-3 text-slate-400">{pr.folder || 'default'}</td>
                       <td className="p-3 font-mono text-cyan-300">{pr.proxy || 'Direct'}</td>
-                      <td className="p-3">{pr.state}</td>
-                      <td className="p-3 flex justify-end gap-1.5">
+                      <td className="p-3">
+                        <span className={pr.state === 'running' ? 'text-emerald-400 font-medium' : 'text-slate-400'}>
+                          {pr.state}
+                        </span>
+                        {pr.window_hidden && (
+                          <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-amber-300">
+                            Headless
+                          </span>
+                        )}
+                        {cdpMap[pr.id]?.cdp_port && pr.state === 'running' && (
+                          <div className="text-[10px] font-mono text-cyan-400 mt-0.5">
+                            CDP :{cdpMap[pr.id].cdp_port}
+                          </div>
+                        )}
+                      </td>
+                      <td className="p-3 flex justify-end gap-1.5 flex-wrap">
                         <button
                           onClick={async () => {
-                            await invoke(pr.state === 'running' ? 'profile_stop' : 'profile_start', { id: pr.id });
-                            await loadAll();
+                            try {
+                              if (pr.state === 'running') {
+                                await invoke('profile_stop', { id: pr.id });
+                              } else {
+                                const port = await invoke('profile_start', { id: pr.id });
+                                setCdpMap((prev) => ({ ...prev, [pr.id]: { cdp_port: port } }));
+                                notify('success', `Đã mở "${pr.name}" với CDP port :${port}`);
+                              }
+                              await loadAll();
+                            } catch (err) {
+                              notify('error', String(err));
+                            }
                           }}
                           className="px-2.5 py-1 rounded bg-emerald-600/20 text-emerald-300 flex items-center gap-1"
                         >
                           {pr.state === 'running' ? <Square className="w-3 h-3" /> : <Play className="w-3 h-3" />}
                           {pr.state === 'running' ? 'Dừng' : 'Mở'}
+                        </button>
+                        {pr.state === 'running' && (
+                          <button
+                            onClick={() => handleFetchCdp(pr.id)}
+                            className="px-2.5 py-1 rounded bg-cyan-600/20 text-cyan-300 flex items-center gap-1"
+                            title="Lấy & copy WebSocket URL cho Playwright/Puppeteer"
+                          >
+                            <Cable className="w-3 h-3" /> CDP WS
+                          </button>
+                        )}
+                        <button
+                          onClick={async () => {
+                            await invoke('profile_toggle_hidden', { id: pr.id, hidden: !pr.window_hidden });
+                            await loadAll();
+                          }}
+                          className="p-1.5 rounded bg-slate-800 text-slate-300 hover:bg-slate-700"
+                          title={pr.window_hidden ? 'Tắt chế độ chạy ẩn (Headless)' : 'Bật chế độ chạy ẩn (Headless)'}
+                        >
+                          {pr.window_hidden ? <EyeOff className="w-3.5 h-3.5 text-amber-300" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                        <button
+                          onClick={() => handleCopyCookies(pr.id)}
+                          className="p-1.5 rounded bg-slate-800 text-slate-300 hover:bg-slate-700"
+                          title="Chép Cookie sang hồ sơ khác"
+                        >
+                          <Cookie className="w-3.5 h-3.5 text-emerald-300" />
                         </button>
                         <button
                           onClick={async () => {
@@ -924,6 +1062,8 @@ export default function App() {
                   ['sing-box Proxy Engine', vmStatus.singbox_ready],
                   ['scrcpy Display Engine', vmStatus.scrcpy_ready],
                   ['Magisk resetprop (Spoof + ARM)', vmStatus.resetprop_ready],
+                  ['LUKS AES-256-XTS Encrypted Overlay', vmStatus.luks_overlay_ready],
+                  ['Open-Source Kernel + Mask Kit', vmStatus.kernel_kit_ready],
                   ['Android ISO (BlissOS / Android-x86)', vmStatus.iso_ready],
                   ['Redroid Kernel + RootFS', vmStatus.kernel_ready && vmStatus.rootfs_ready],
                 ].map(([label, ok]) => (
@@ -935,9 +1075,116 @@ export default function App() {
                   </div>
                 ))}
               </div>
-              <div className="text-slate-400 pt-2 border-t border-slate-800">
-                💡 Động cơ <b>QEMU-AVD WHPX</b> (chạy lõi QEMU + ARM64 <code>libndk_translation</code> + <code>scrcpy</code> + <code>resetprop</code> + fake <code>/proc/cpuinfo</code> &amp; <code>/proc/uptime</code> 10–30 ngày) luôn sẵn sàng chạy ngay 100%. Nếu muốn dùng thêm <b>QEMU Standalone</b>, bạn chỉ cần tải ISO BlissOS 17 (Android 14) rồi bấm <b>Nạp file ISO</b> ở trên.
+
+              {/* LUKS AES-256-XTS Encrypted Overlay Panel */}
+              <div className="p-4 rounded-xl border border-emerald-500/25 bg-slate-950/80 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2 font-semibold text-white">
+                    <Lock className="w-4 h-4 text-emerald-400" />
+                    Ổ đĩa mã hóa LUKS Overlay (AES-256-XTS + Windows Named Pipe)
+                  </div>
+                  <button
+                    onClick={handleCreateLuksOverlay}
+                    disabled={busyId === 'luks-create' || !vmStatus.qemu_ready}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold"
+                  >
+                    {busyId === 'luks-create'
+                      ? 'Đang mã hóa...'
+                      : luksInfo?.exists
+                      ? 'Tạo lại LUKS Overlay (64 MB)'
+                      : 'Khởi tạo LUKS Overlay (64 MB)'}
+                  </button>
+                </div>
+                {luksInfo?.exists ? (
+                  <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px] text-slate-400">
+                    <div>File: <span className="text-emerald-300">{luksInfo.path}</span></div>
+                    <div>Thuật toán: <span className="text-cyan-300">{luksInfo.cipher} / {luksInfo.hash}</span></div>
+                    <div>Dung lượng: <span className="text-slate-200">{luksInfo.virtual_size || '64 MiB'}</span></div>
+                    <div>Lưu khóa: <span className="text-slate-200">{luksInfo.key_storage}</span></div>
+                  </div>
+                ) : (
+                  <div className="text-slate-400">
+                    Chưa khởi tạo file <code>overlay-ah-mask.img</code>. Bấm nút bên trên để tạo ổ mã hóa LUKS chuẩn AES-256-XTS độc lập, lưu khóa tự động trong Windows Credential Manager và truyền trong RAM qua Named Pipe khi chạy QEMU.
+                  </div>
+                )}
               </div>
+
+              <div className="text-slate-400 pt-2 border-t border-slate-800">
+                💡 Động cơ <b>QEMU-AVD WHPX</b> (chạy lõi QEMU + ARM64 <code>libndk_translation</code> + <code>scrcpy</code> + <code>resetprop</code> + Android 15 + SIM XML patch + fake <code>/proc/cpuinfo</code> &amp; <code>/proc/uptime</code> 10–30 ngày) luôn sẵn sàng chạy ngay 100%. Bộ mã nguồn build <b>Custom Linux Kernel + Cloak Patch</b> nằm tại <code>runtime/kernel/</code>.
+              </div>
+            </div>
+          </div>
+        )}
+
+        {tab === 'logs' && (
+          <div className="space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="text-xl font-semibold">{t.logs}</h2>
+                <p className="text-xs text-slate-400">
+                  Nhật ký kiểm toán thật lưu trong SQLite (<code>androidhub.sqlite3 • logs</code>)
+                </p>
+              </div>
+              <div className="flex gap-2">
+                <button
+                  onClick={loadAll}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" /> Làm mới
+                </button>
+                <button
+                  onClick={async () => {
+                    await invoke('logs_clear');
+                    notify('success', 'Đã xóa nhật ký.');
+                    await loadAll();
+                  }}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-950/60 hover:bg-red-900/60 text-red-300 text-xs"
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Xóa log
+                </button>
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-800 bg-slate-900/40 overflow-hidden">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-900/80 border-b border-slate-800 text-[11px] uppercase text-slate-400">
+                  <tr>
+                    <th className="p-3 w-44">Thời gian</th>
+                    <th className="p-3 w-20">Mức</th>
+                    <th className="p-3 w-24">Nguồn</th>
+                    <th className="p-3">Nội dung</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60 font-mono text-[11px]">
+                  {logs.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="p-8 text-center text-slate-500">
+                        Chưa có bản ghi nhật ký nào.
+                      </td>
+                    </tr>
+                  ) : (
+                    logs.map((row) => (
+                      <tr key={row.id} className="hover:bg-slate-800/35">
+                        <td className="p-2.5 text-slate-400">{row.created_at.replace('T', ' ').slice(0, 19)}</td>
+                        <td className="p-2.5">
+                          <span
+                            className={`px-1.5 py-0.5 rounded font-semibold ${
+                              row.level === 'ERROR'
+                                ? 'bg-red-500/20 text-red-300'
+                                : row.level === 'WARN'
+                                ? 'bg-amber-500/20 text-amber-300'
+                                : 'bg-emerald-500/15 text-emerald-300'
+                            }`}
+                          >
+                            {row.level}
+                          </span>
+                        </td>
+                        <td className="p-2.5 text-cyan-300">{row.source}</td>
+                        <td className="p-2.5 text-slate-200">{row.message}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
             </div>
           </div>
         )}
@@ -1006,17 +1253,27 @@ export default function App() {
             <h2 className="text-xl font-semibold">{t.docs}</h2>
             <div className="p-5 rounded-xl border border-slate-800 bg-slate-900/60 space-y-2.5 text-xs">
               {[
-                ['GET', '/v1/status', 'Trạng thái tổng quan'],
+                ['POST', '/mcp', 'MCP Server JSON-RPC 2.0 (initialize, tools/list, tools/call — 19 công cụ)'],
+                ['GET', '/v1/status', 'Trạng thái tổng quan (MCP, LUKS, phones, profiles)'],
+                ['GET', '/v1/logs', 'Đọc nhật ký kiểm toán SQLite (?limit=100)'],
+                ['POST', '/v1/messages', 'Local AI Assistant router'],
                 ['GET', '/v1/adb/devices', 'Danh sách thiết bị ADB đang kết nối'],
                 ['GET', '/v1/phones', 'Danh sách điện thoại'],
                 ['POST', '/v1/phones/{id}/start', 'Khởi chạy điện thoại'],
                 ['POST', '/v1/phones/{id}/stop', 'Dừng điện thoại'],
+                ['POST', '/v1/phones/{id}/new-identity', 'Sinh danh tính IMEI/IMSI/ICCID/MAC mới'],
+                ['POST', '/v1/phones/{id}/apply-identity', 'Áp dụng nóng danh tính Android 15 + SIM vào máy đang chạy'],
+                ['POST', '/v1/phones/{id}/region/follow-network', 'Khớp vùng/múi giờ/GPS theo Proxy'],
+                ['POST', '/v1/phones/{id}/proxy-rotation/select', 'Xoay sang Proxy kế tiếp trong pool'],
                 ['POST', '/v1/phones/{id}/gps', 'Đặt GPS {"lat":35.67,"lon":139.65}'],
                 ['GET', '/v1/phones/{id}/screenshot', 'Chụp ảnh màn hình (png_base64)'],
                 ['POST', '/v1/phones/{id}/adb/tap', 'Chạm tọa độ {"x":500,"y":1000}'],
+                ['GET', '/v1/profiles/{id}/automation', 'Lấy CDP ws_endpoint cho Playwright/Puppeteer'],
+                ['POST', '/v1/profiles/{id}/copy-cookies', 'Chép Cookie giữa 2 hồ sơ {"target_id":"..."}'],
+                ['POST', '/v1/proxies/check', 'Kiểm tra Proxy HTTP/SOCKS5 (hỗ trợ user/pass auth)'],
                 ['POST', '/v1/sync/arrange', 'Xếp lưới các cửa sổ điện thoại {"columns":3}'],
-                ['GET', '/v1/phone-apps', 'Danh sách Kho APK'],
                 ['GET', '/v1/vm/status', 'Trạng thái môi trường QEMU/Redroid'],
+                ['POST', '/v1/vm/luks/create', 'Khởi tạo ổ đĩa mã hóa LUKS AES-256-XTS'],
               ].map(([m, p, d]) => (
                 <div key={p} className="flex items-center gap-3 py-1.5 border-b border-slate-800/70 last:border-0">
                   <span className={`w-12 text-center py-0.5 rounded font-mono font-bold ${m === 'GET' ? 'bg-cyan-500/15 text-cyan-400' : 'bg-emerald-500/15 text-emerald-400'}`}>
@@ -1044,6 +1301,8 @@ export default function App() {
           onSaveCreate={handleSaveCreatePhone}
           onSaveEdit={handleSaveEditPhone}
           onNewIdentity={handleNewIdentity}
+          onApplyIdentityLive={handleApplyIdentityLive}
+          onRotateProxy={handleRotateProxy}
           onApplyGps={handleApplyGps}
           onFollowNetwork={handleFollowNetwork}
           onInstallApkFromCatalog={handleInstallManyApk}

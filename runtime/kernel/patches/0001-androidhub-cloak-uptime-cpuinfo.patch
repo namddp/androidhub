@@ -1,0 +1,90 @@
+From: AndroidHub Open-Source Kernel Kit <opensource@androidhub.local>
+Subject: [PATCH] androidhub: kernel-level uptime offset & ARMv8 cpuinfo cloak
+
+Adds two optional kernel boot parameters for open-source Android/Redroid QEMU VMs:
+  - androidhub.boot_offset_sec=<seconds>  Shifts /proc/uptime & CLOCK_BOOTTIME
+  - androidhub.mask_x86=1                 Masks x86_64 /proc/cpuinfo as ARMv8
+
+---
+ fs/proc/uptime.c          | 14 +++++++++++++-
+ arch/x86/kernel/cpu/proc.c| 27 +++++++++++++++++++++++++++
+ 2 files changed, 40 insertions(+), 1 deletion(-)
+
+diff --git a/fs/proc/uptime.c b/fs/proc/uptime.c
+index 1111111..2222222 100644
+--- a/fs/proc/uptime.c
++++ b/fs/proc/uptime.c
+@@ -7,6 +7,17 @@
+ #include <linux/sched/stat.h>
+ #include <linux/seq_file.h>
+ #include <linux/time.h>
+ #include <linux/time_namespace.h>
+ #include <linux/kernel_stat.h>
++#include <linux/moduleparam.h>
++
++static unsigned long ah_boot_offset_sec;
++static int __init ah_parse_boot_offset(char *str)
++{
++	if (kstrtoul(str, 10, &ah_boot_offset_sec))
++		ah_boot_offset_sec = 0;
++	return 1;
++}
++__setup("androidhub.boot_offset_sec=", ah_parse_boot_offset);
+ 
+ static int uptime_proc_show(struct seq_file *m, void *v)
+ {
+@@ -16,6 +27,7 @@ static int uptime_proc_show(struct seq_file *m, void *v)
+ 
+ 	ktime_get_boottime_ts64(&uptime);
+ 	timens_add_boottime(&uptime);
++	uptime.tv_sec += (time64_t)ah_boot_offset_sec;
+ 
+ 	nsec = 0;
+ 	for_each_possible_cpu(i)
+@@ -23,7 +35,7 @@ static int uptime_proc_show(struct seq_file *m, void *v)
+ 
+ 	idle.tv_sec = div_u64_rem(nsec, NSEC_PER_SEC, &rem);
+ 	idle.tv_nsec = rem;
+-	seq_printf(m, "%lu.%02lu %lu.%02lu\n",
++	idle.tv_sec += (time64_t)(ah_boot_offset_sec * num_online_cpus());
++	seq_printf(m, "%lu.%02lu %lu.%02lu\n",
+ 			(unsigned long) uptime.tv_sec,
+ 			(uptime.tv_nsec / (NSEC_PER_SEC / 100)),
+diff --git a/arch/x86/kernel/cpu/proc.c b/arch/x86/kernel/cpu/proc.c
+index 3333333..4444444 100644
+--- a/arch/x86/kernel/cpu/proc.c
++++ b/arch/x86/kernel/cpu/proc.c
+@@ -8,6 +8,15 @@
+ #include <asm/cpu.h>
+ #include <asm/fpu/api.h>
+ 
++static int ah_mask_x86;
++static int __init ah_parse_mask_x86(char *str)
++{
++	if (kstrtoint(str, 10, &ah_mask_x86))
++		ah_mask_x86 = 0;
++	return 1;
++}
++__setup("androidhub.mask_x86=", ah_parse_mask_x86);
++
+ static int show_cpuinfo(struct seq_file *m, void *v)
+ {
+ 	struct cpuinfo_x86 *c = v;
+ 	unsigned int cpu = c->cpu_index;
++
++	if (ah_mask_x86) {
++		seq_printf(m,
++			"processor\t: %u\n"
++			"BogoMIPS\t: 38.40\n"
++			"Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics\n"
++			"CPU implementer\t: 0x41\n"
++			"CPU architecture: 8\n"
++			"CPU variant\t: 0x0\n"
++			"CPU part\t: 0xd80\n"
++			"CPU revision\t: 1\n\n",
++			cpu);
++		return 0;
++	}
+ 
+ 	seq_printf(m, "processor\t: %u\n"
+ 		   "vendor_id\t: %s\n",

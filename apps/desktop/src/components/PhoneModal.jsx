@@ -1,5 +1,20 @@
 import { useState } from 'react';
-import { X, Cpu, Smartphone, MapPin, Shield, Fingerprint, Package, RefreshCw } from 'lucide-react';
+import { X, Cpu, Smartphone, MapPin, Shield, Fingerprint, Package, RefreshCw, Zap } from 'lucide-react';
+
+const COUNTRY_PRESETS = {
+  JP: { label: 'JP — Nhật Bản', locale: 'ja-JP', tz: 'Asia/Tokyo', carrier: 'NTT DOCOMO', lat: 35.6762, lon: 139.6503 },
+  US: { label: 'US — Hoa Kỳ', locale: 'en-US', tz: 'America/New_York', carrier: 'T-Mobile', lat: 40.7128, lon: -74.006 },
+  VN: { label: 'VN — Việt Nam', locale: 'vi-VN', tz: 'Asia/Ho_Chi_Minh', carrier: 'Viettel', lat: 21.0278, lon: 105.8342 },
+  KR: { label: 'KR — Hàn Quốc', locale: 'ko-KR', tz: 'Asia/Seoul', carrier: 'SKTelecom', lat: 37.5665, lon: 126.978 },
+  SG: { label: 'SG — Singapore', locale: 'en-SG', tz: 'Asia/Singapore', carrier: 'Singtel', lat: 1.3521, lon: 103.8198 },
+  GB: { label: 'GB — Vương quốc Anh', locale: 'en-GB', tz: 'Europe/London', carrier: 'EE', lat: 51.5074, lon: -0.1278 },
+  DE: { label: 'DE — Đức', locale: 'de-DE', tz: 'Europe/Berlin', carrier: 'Telekom.de', lat: 52.52, lon: 13.405 },
+  FR: { label: 'FR — Pháp', locale: 'fr-FR', tz: 'Europe/Paris', carrier: 'Orange F', lat: 48.8566, lon: 2.3522 },
+  TH: { label: 'TH — Thái Lan', locale: 'th-TH', tz: 'Asia/Bangkok', carrier: 'AIS', lat: 13.7563, lon: 100.5018 },
+  ID: { label: 'ID — Indonesia', locale: 'id-ID', tz: 'Asia/Jakarta', carrier: 'Telkomsel', lat: -6.2088, lon: 106.8456 },
+  AU: { label: 'AU — Úc', locale: 'en-AU', tz: 'Australia/Sydney', carrier: 'Telstra', lat: -33.8688, lon: 151.2093 },
+  CA: { label: 'CA — Canada', locale: 'en-CA', tz: 'America/Toronto', carrier: 'Rogers', lat: 43.6532, lon: -79.3832 },
+};
 
 export default function PhoneModal({
   mode, // 'create' | 'edit'
@@ -12,6 +27,8 @@ export default function PhoneModal({
   onSaveCreate,
   onSaveEdit,
   onNewIdentity,
+  onApplyIdentityLive,
+  onRotateProxy,
   onApplyGps,
   onFollowNetwork,
   onInstallApkFromCatalog,
@@ -39,6 +56,13 @@ export default function PhoneModal({
     timezone: initialPhone?.timezone || 'Asia/Tokyo',
     carrier: initialPhone?.carrier || 'NTT DOCOMO',
     proxy: initialPhone?.proxy || '',
+    proxyRotationText: (() => {
+      try {
+        return JSON.parse(initialPhone?.proxy_rotation || '[]').join('\n');
+      } catch {
+        return '';
+      }
+    })(),
     gps_lat: initialPhone?.gps_lat ?? 35.6762,
     gps_lon: initialPhone?.gps_lon ?? 139.6503,
     autoStart: true,
@@ -67,9 +91,14 @@ export default function PhoneModal({
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
+    const rotationArr = form.proxyRotationText
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean);
     const payload = {
       ...form,
       tags: JSON.stringify(tagsArr),
+      proxy_rotation: JSON.stringify(rotationArr),
       gps_lat: Number(form.gps_lat) || 35.6762,
       gps_lon: Number(form.gps_lon) || 139.6503,
       uptime_days: Math.max(10, Math.min(30, Number(form.uptime_days) || 18)),
@@ -300,15 +329,16 @@ export default function PhoneModal({
                     value={form.country}
                     onChange={(e) => {
                       const c = e.target.value;
-                      if (c === 'US') setCityPreset('US', 'en-US', 'America/New_York', 'T-Mobile', 40.7128, -74.006);
-                      else if (c === 'VN') setCityPreset('VN', 'vi-VN', 'Asia/Ho_Chi_Minh', 'Viettel', 21.0278, 105.8342);
-                      else setCityPreset('JP', 'ja-JP', 'Asia/Tokyo', 'NTT DOCOMO', 35.6762, 139.6503);
+                      const cp = COUNTRY_PRESETS[c] || COUNTRY_PRESETS.JP;
+                      setCityPreset(c, cp.locale, cp.tz, cp.carrier, cp.lat, cp.lon);
                     }}
                     className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800"
                   >
-                    <option value="JP">JP — Nhật Bản</option>
-                    <option value="US">US — Hoa Kỳ</option>
-                    <option value="VN">VN — Việt Nam</option>
+                    {Object.entries(COUNTRY_PRESETS).map(([code, cp]) => (
+                      <option key={code} value={code}>
+                        {cp.label}
+                      </option>
+                    ))}
                   </select>
                 </div>
                 <div>
@@ -342,18 +372,29 @@ export default function PhoneModal({
 
               {mode === 'edit' && (
                 <div className="p-3.5 rounded-xl border border-slate-800 bg-slate-950/70 space-y-2">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
                     <span className="font-medium text-slate-200">Thông số SIM / Modem hiện tại</span>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const res = await onNewIdentity(initialPhone.id);
-                        if (res) setSimPreview(res);
-                      }}
-                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300"
-                    >
-                      <RefreshCw className="w-3 h-3" /> Đổi danh tính ngẫu nhiên
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const res = await onNewIdentity(initialPhone.id);
+                          if (res) setSimPreview(res);
+                        }}
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300"
+                      >
+                        <RefreshCw className="w-3 h-3" /> Đổi danh tính ngẫu nhiên
+                      </button>
+                      {onApplyIdentityLive && (
+                        <button
+                          type="button"
+                          onClick={() => onApplyIdentityLive(initialPhone.id)}
+                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/35 text-cyan-300"
+                        >
+                          <Zap className="w-3 h-3" /> Áp dụng ngay vào máy đang chạy
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px] text-slate-400">
                     <div>IMEI: <span className="text-slate-200">{simPreview.imei || 'chưa sinh'}</span></div>
@@ -452,14 +493,40 @@ export default function PhoneModal({
                   ))}
                 </select>
               </div>
+              <div>
+                <label className="block text-slate-400 mb-1">
+                  Danh sách Proxy xoay (Proxy Rotation — mỗi dòng 1 URL)
+                </label>
+                <textarea
+                  rows={3}
+                  placeholder="http://1.2.3.4:8080&#10;socks5://5.6.7.8:1080"
+                  value={form.proxyRotationText}
+                  onChange={(e) => setForm({ ...form, proxyRotationText: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono text-xs"
+                />
+              </div>
               {mode === 'edit' && (
-                <button
-                  type="button"
-                  onClick={() => onFollowNetwork(initialPhone.id)}
-                  className="px-4 py-2 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 font-medium"
-                >
-                  Khớp vùng / múi giờ / GPS tự động theo Proxy
-                </button>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onFollowNetwork(initialPhone.id)}
+                    className="px-4 py-2 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 font-medium"
+                  >
+                    Khớp vùng / múi giờ / GPS tự động theo Proxy
+                  </button>
+                  {onRotateProxy && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const updated = await onRotateProxy(initialPhone.id);
+                        if (updated) setForm((prev) => ({ ...prev, proxy: updated.proxy }));
+                      }}
+                      className="px-4 py-2 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/35 text-cyan-300 font-medium"
+                    >
+                      Xoay sang Proxy kế tiếp
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           )}
