@@ -397,6 +397,16 @@ pub fn start_phone_process(
     conn: &Connection,
     running_map: &mut HashMap<String, u32>,
 ) -> Result<(), String> {
+    start_phone_process_with_proxy(phone, conn, running_map, None, false)
+}
+
+pub fn start_phone_process_with_proxy(
+    phone: &mut PhoneProfile,
+    conn: &Connection,
+    running_map: &mut HashMap<String, u32>,
+    local_proxy_port: Option<u16>,
+    headless_scrcpy: bool,
+) -> Result<(), String> {
     if phone.runtime == "qemu-redroid" {
         let status = qemu_runner::inspect_vm_environment();
         if !status.qemu_ready || !status.kernel_ready || !status.initrd_ready || !status.rootfs_ready {
@@ -429,6 +439,8 @@ pub fn start_phone_process(
         if phone.adb_serial.is_empty() {
             set_phone_serial(conn, &phone.id, "127.0.0.1:6300")?;
         }
+        set_phone_state(conn, &phone.id, "booting")?;
+        return Ok(());
     } else if phone.runtime == "avd" {
         if phone.adb_serial.trim().is_empty() || !phone.adb_serial.starts_with("ah_") {
             let avd_name = create_isolated_avd(&phone.id, &phone.preset)?;
@@ -443,14 +455,21 @@ pub fn start_phone_process(
         let mut cmd = adb::hidden_command(&emu);
         cmd.env("ANDROID_SDK_ROOT", &sdk_root)
             .env("ANDROID_HOME", &sdk_root)
-            .args(["-avd", &phone.adb_serial, "-no-snapshot-load"]);
-        if !phone.proxy.trim().is_empty() {
+            .args(["-avd", &phone.adb_serial, "-no-snapshot-load", "-gpu", "host"]);
+        if headless_scrcpy {
+            cmd.arg("-no-window");
+        }
+        if let Some(port) = local_proxy_port {
+            cmd.args(["-http-proxy", &format!("http://127.0.0.1:{port}")]);
+        } else if !phone.proxy.trim().is_empty() {
             cmd.args(["-http-proxy", phone.proxy.trim()]);
         }
         let child = cmd
             .spawn()
             .map_err(|e| format!("Không mở được emulator: {e}"))?;
         running_map.insert(phone.id.clone(), child.id());
+        set_phone_state(conn, &phone.id, "booting")?;
+        return Ok(());
     }
     set_phone_state(conn, &phone.id, "running")
 }

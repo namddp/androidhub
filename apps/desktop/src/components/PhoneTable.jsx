@@ -10,6 +10,7 @@ import {
   Wifi,
   CheckSquare,
   Package,
+  Monitor,
 } from 'lucide-react';
 
 export default function PhoneTable({
@@ -29,6 +30,7 @@ export default function PhoneTable({
   onTogglePhone,
   onDeletePhone,
   onOpenControl,
+  onOpenScreen,
   onScanAdb,
   onAttachAdb,
   onBatchAction,
@@ -304,15 +306,25 @@ export default function PhoneTable({
                         className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium ${
                           p.state === 'running'
                             ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                            : p.state === 'booting'
+                            ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30'
                             : 'bg-slate-800 text-slate-400'
                         }`}
                       >
                         <span
                           className={`w-1.5 h-1.5 rounded-full ${
-                            p.state === 'running' ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'
+                            p.state === 'running'
+                              ? 'bg-emerald-400 animate-pulse'
+                              : p.state === 'booting'
+                              ? 'bg-cyan-400 animate-ping'
+                              : 'bg-slate-500'
                           }`}
                         />
-                        {p.state === 'running' ? 'Đang chạy' : 'Đã dừng'}
+                        {p.state === 'running'
+                          ? 'Đang chạy'
+                          : p.state === 'booting'
+                          ? 'Đang khởi động...'
+                          : 'Đã dừng'}
                       </span>
                     </td>
                     <td className="p-3">
@@ -321,17 +333,24 @@ export default function PhoneTable({
                           onClick={() => onTogglePhone(p)}
                           disabled={busyId === p.id}
                           className={`px-2.5 py-1 rounded-md font-medium flex items-center gap-1 ${
-                            p.state === 'running'
+                            p.state === 'running' || p.state === 'booting'
                               ? 'bg-amber-600/20 hover:bg-amber-600/35 text-amber-300'
                               : 'bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300'
                           }`}
                         >
-                          {p.state === 'running' ? (
+                          {p.state === 'running' || p.state === 'booting' ? (
                             <Square className="w-3 h-3" />
                           ) : (
                             <Play className="w-3 h-3" />
                           )}
-                          {p.state === 'running' ? 'Dừng' : 'Mở'}
+                          {p.state === 'running' || p.state === 'booting' ? 'Dừng' : 'Mở'}
+                        </button>
+                        <button
+                          onClick={() => onOpenScreen(p)}
+                          className="p-1.5 rounded-md bg-cyan-600/20 hover:bg-cyan-600/35 text-cyan-300"
+                          title="Mở cửa sổ màn hình scrcpy"
+                        >
+                          <Monitor className="w-3.5 h-3.5" />
                         </button>
                         <button
                           onClick={() => onOpenControl(p)}

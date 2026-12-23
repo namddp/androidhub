@@ -1,4 +1,4 @@
-use crate::{adb, db, phone_apps, phones, profiles, proxies, qemu_runner, window_sync, AppState, OperationStatus};
+use crate::{adb, db, phone_apps, phone_runtime, phones, profiles, proxies, qemu_runner, window_sync, AppState, OperationStatus};
 use axum::{
     extract::{Path, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -192,17 +192,62 @@ async fn start_phone_api(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let conn = state.db.lock().unwrap();
-    let mut running = state.running_phones.lock().unwrap();
-    let phone = phones::list_phones(&conn)
-        .ok()
-        .and_then(|l| l.into_iter().find(|p| p.id == id));
-    match phone {
-        Some(mut p) => match phones::start_phone_process(&mut p, &conn, &mut running) {
-            Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "id": id, "state": "running" }))),
-            Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))),
-        },
-        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "phone_not_found" }))),
+    let scrcpy_ready = qemu_runner::inspect_vm_environment().scrcpy_ready;
+    let res = {
+        let conn = state.db.lock().unwrap();
+        let mut running = state.running_phones.lock().unwrap();
+        let mut running_px = state.running_proxies.lock().unwrap();
+        let phone = phones::list_phones(&conn)
+            .ok()
+            .and_then(|l| l.into_iter().find(|p| p.id == id));
+        match phone {
+            Some(mut p) => match phone_runtime::start_singbox_for_phone(
+                &state.data_root,
+                &conn,
+                &p,
+                &mut running_px,
+            ) {
+                Ok(lp) => match phones::start_phone_process_with_proxy(
+                    &mut p,
+                    &conn,
+                    &mut running,
+                    lp,
+                    scrcpy_ready,
+                ) {
+                    Ok(()) => Ok((p, lp)),
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            },
+            None => Err("phone_not_found".to_string()),
+        }
+    };
+    match res {
+        Ok((p, lp)) => {
+            if p.runtime == "avd" || p.runtime == "qemu-redroid" {
+                phone_runtime::spawn_boot_provisioner(
+                    state.db.clone(),
+                    state.running_viewers.clone(),
+                    p,
+                    lp,
+                    scrcpy_ready,
+                );
+            } else if scrcpy_ready {
+                if let Ok(serial) = adb::resolve_online_serial(&p.runtime, &p.adb_serial) {
+                    if let Ok(pid) = phone_runtime::launch_scrcpy_window(
+                        &serial,
+                        &format!("{} [{}]", p.name, p.preset),
+                    ) {
+                        state.running_viewers.lock().unwrap().insert(p.id, pid);
+                    }
+                }
+            }
+            (StatusCode::OK, Json(json!({ "ok": true, "id": id, "state": "booting" })))
+        }
+        Err(e) if e == "phone_not_found" => {
+            (StatusCode::NOT_FOUND, Json(json!({ "error": "phone_not_found" })))
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))),
     }
 }
 

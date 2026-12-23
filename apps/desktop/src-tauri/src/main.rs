@@ -1,7 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use androidhub_core::{
-    adb, api, db, mcp, phone_apps, phones, profiles, proxies, qemu_runner, window_sync, AppState,
+    adb, api, db, mcp, phone_apps, phone_runtime, phones, profiles, proxies, qemu_runner,
+    window_sync, AppState,
 };
 use serde_json::{json, Value};
 use tauri::State;
@@ -140,19 +141,79 @@ fn phone_update(
 
 #[tauri::command]
 fn phone_start(state: State<AppState>, id: String) -> Result<(), String> {
-    let conn = state.db.lock().unwrap();
-    let mut running = state.running_phones.lock().unwrap();
-    let mut phone = phones::list_phones(&conn)?
-        .into_iter()
-        .find(|p| p.id == id)
-        .ok_or_else(|| "Không tìm thấy điện thoại".to_string())?;
-    phones::start_phone_process(&mut phone, &conn, &mut running)
+    let scrcpy_ready = qemu_runner::inspect_vm_environment().scrcpy_ready;
+    let phone = {
+        let conn = state.db.lock().unwrap();
+        let mut running = state.running_phones.lock().unwrap();
+        let mut running_px = state.running_proxies.lock().unwrap();
+        let mut phone = phones::list_phones(&conn)?
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| "Không tìm thấy điện thoại".to_string())?;
+        let local_port = phone_runtime::start_singbox_for_phone(
+            &state.data_root,
+            &conn,
+            &phone,
+            &mut running_px,
+        )?;
+        phones::start_phone_process_with_proxy(
+            &mut phone,
+            &conn,
+            &mut running,
+            local_port,
+            scrcpy_ready,
+        )?;
+        (phone, local_port)
+    };
+    let (p_clone, lp) = phone;
+    if p_clone.runtime == "avd" || p_clone.runtime == "qemu-redroid" {
+        phone_runtime::spawn_boot_provisioner(
+            state.db.clone(),
+            state.running_viewers.clone(),
+            p_clone,
+            lp,
+            scrcpy_ready,
+        );
+    } else if scrcpy_ready {
+        if let Ok(serial) = adb::resolve_online_serial(&p_clone.runtime, &p_clone.adb_serial) {
+            let pid = phone_runtime::launch_scrcpy_window(
+                &serial,
+                &format!("{} [{}]", p_clone.name, p_clone.preset),
+            )?;
+            state.running_viewers.lock().unwrap().insert(p_clone.id, pid);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn phone_open_screen(state: State<AppState>, id: String) -> Result<(), String> {
+    let phone = {
+        let conn = state.db.lock().unwrap();
+        phones::list_phones(&conn)?
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| "Không tìm thấy điện thoại".to_string())?
+    };
+    let serial = adb::resolve_online_serial(&phone.runtime, &phone.adb_serial)?;
+    let pid = phone_runtime::launch_scrcpy_window(
+        &serial,
+        &format!("{} [{}]", phone.name, phone.preset),
+    )?;
+    state.running_viewers.lock().unwrap().insert(phone.id, pid);
+    Ok(())
 }
 
 #[tauri::command]
 fn phone_stop(state: State<AppState>, id: String) -> Result<(), String> {
     let conn = state.db.lock().unwrap();
     let mut running = state.running_phones.lock().unwrap();
+    if let Some(pid) = state.running_proxies.lock().unwrap().remove(&id) {
+        adb::kill_pid(pid);
+    }
+    if let Some(pid) = state.running_viewers.lock().unwrap().remove(&id) {
+        adb::kill_pid(pid);
+    }
     let phone = phones::list_phones(&conn)?
         .into_iter()
         .find(|p| p.id == id)
@@ -571,6 +632,7 @@ fn main() {
             phone_create,
             phone_update,
             phone_start,
+            phone_open_screen,
             phone_stop,
             phone_delete,
             phones_batch_action,

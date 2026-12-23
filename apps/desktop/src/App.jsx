@@ -147,6 +147,14 @@ export default function App() {
     loadAll();
   }, []);
 
+  useEffect(() => {
+    if (!phones.some((p) => p.state === 'booting')) return;
+    const interval = setInterval(() => {
+      invoke('phones_list').then(setPhones).catch(() => {});
+    }, 3000);
+    return () => clearInterval(interval);
+  }, [phones]);
+
   // Phone Actions
   const handleSaveCreatePhone = async (payload) => {
     setBusyId('create-phone');
@@ -207,13 +215,23 @@ export default function App() {
   const handleTogglePhone = async (p) => {
     setBusyId(p.id);
     try {
-      await invoke(p.state === 'running' ? 'phone_stop' : 'phone_start', { id: p.id });
-      notify('success', p.state === 'running' ? `Đã dừng "${p.name}".` : `Đang khởi chạy "${p.name}"...`);
+      const isActive = p.state === 'running' || p.state === 'booting';
+      await invoke(isActive ? 'phone_stop' : 'phone_start', { id: p.id });
+      notify('success', isActive ? `Đã dừng "${p.name}".` : `Đang khởi chạy "${p.name}"...`);
       await loadAll();
     } catch (err) {
       notify('error', String(err));
     } finally {
       setBusyId('');
+    }
+  };
+
+  const handleOpenScreen = async (p) => {
+    try {
+      await invoke('phone_open_screen', { id: p.id });
+      notify('success', `Đã mở cửa sổ scrcpy cho "${p.name}".`);
+    } catch (err) {
+      notify('error', String(err));
     }
   };
 
@@ -601,6 +619,7 @@ export default function App() {
               setIdentityInfo(null);
               refreshControlData(p.id);
             }}
+            onOpenScreen={handleOpenScreen}
             onScanAdb={async () => {
               const devs = await invoke('adb_devices');
               setAdbDevices(devs || []);

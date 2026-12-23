@@ -17,6 +17,7 @@ pub struct VmEnvironmentStatus {
     pub initrd_ready: bool,
     pub rootfs_ready: bool,
     pub scrcpy_ready: bool,
+    pub scrcpy_path: String,
 }
 
 pub fn preferred_vm_pack_dir() -> PathBuf {
@@ -77,6 +78,7 @@ pub fn inspect_vm_environment() -> VmEnvironmentStatus {
         initrd_ready: pack_dir.join("initrd.img").exists(),
         rootfs_ready: pack_dir.join("rootfs.img").exists(),
         scrcpy_ready: scrcpy.is_some(),
+        scrcpy_path: scrcpy.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
     }
 }
 

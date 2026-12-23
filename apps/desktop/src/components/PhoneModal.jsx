@@ -173,9 +173,9 @@ export default function PhoneModal({
                   onChange={(e) => setForm({ ...form, runtime: e.target.value })}
                   className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm disabled:opacity-60"
                 >
-                  <option value="avd">Máy ảo AVD độc lập (Android 15)</option>
+                  <option value="avd">Máy ảo độc lập (AVD + scrcpy + resetprop — Khuyên dùng)</option>
                   <option value="adb">Máy thật / ADB có sẵn</option>
-                  <option value="qemu-redroid">QEMU + Redroid WHPX (qcow2)</option>
+                  <option value="qemu-redroid">QEMU + Redroid WHPX (Cần gói vm-pack)</option>
                 </select>
               </div>
               {form.runtime === 'adb' && (

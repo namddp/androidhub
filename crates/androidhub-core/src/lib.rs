@@ -4,6 +4,7 @@ pub mod credentials;
 pub mod db;
 pub mod mcp;
 pub mod phone_apps;
+pub mod phone_runtime;
 pub mod phones;
 pub mod profiles;
 pub mod proxies;
@@ -22,6 +23,8 @@ pub struct AppState {
     pub operations: Arc<RwLock<HashMap<String, OperationStatus>>>,
     pub running_phones: Arc<Mutex<HashMap<String, u32>>>,
     pub running_profiles: Arc<Mutex<HashMap<String, u32>>>,
+    pub running_proxies: Arc<Mutex<HashMap<String, u32>>>,
+    pub running_viewers: Arc<Mutex<HashMap<String, u32>>>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -55,7 +58,7 @@ impl AppState {
         let db_path = root.join("androidhub.sqlite3");
         let conn = db::open_and_migrate(&db_path).map_err(|e| e.to_string())?;
         let _ = conn.execute("UPDATE profiles SET state = 'stopped' WHERE state = 'running'", []);
-        let _ = conn.execute("UPDATE phones SET state = 'stopped' WHERE state = 'running'", []);
+        let _ = conn.execute("UPDATE phones SET state = 'stopped' WHERE state IN ('running', 'booting')", []);
 
         Ok(Self {
             data_root: root,
@@ -63,6 +66,8 @@ impl AppState {
             operations: Arc::new(RwLock::new(HashMap::new())),
             running_phones: Arc::new(Mutex::new(HashMap::new())),
             running_profiles: Arc::new(Mutex::new(HashMap::new())),
+            running_proxies: Arc::new(Mutex::new(HashMap::new())),
+            running_viewers: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 }
