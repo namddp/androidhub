@@ -1,0 +1,35 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "androidhub",
+  "version": "0.4.11",
+  "identifier": "org.androidhub.app",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Android Hub",
+        "width": 1360,
+        "height": 860,
+        "minWidth": 1024,
+        "minHeight": 680,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' http://tauri.localhost; script-src 'self' http://tauri.localhost; style-src 'self' 'unsafe-inline' http://tauri.localhost; img-src 'self' data: blob: http://tauri.localhost; connect-src ipc: http://ipc.localhost http://127.0.0.1:51790; object-src 'none'; base-uri 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "../../../app.ico"
+    ]
+  }
+}

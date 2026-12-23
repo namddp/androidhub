@@ -1,0 +1,23 @@
+# Build & runtime outputs
+/target/
+/release/
+/apps/desktop/dist/
+/apps/desktop/node_modules/
+/apps/desktop/src-tauri/target/
+/apps/desktop/src-tauri/gen/
+/phone-host/*.exe
+
+# Local data & secrets
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+.env
+.env.*
+*.log
+*.zip
+
+# OS & editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

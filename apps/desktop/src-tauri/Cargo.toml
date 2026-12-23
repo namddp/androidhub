@@ -1,0 +1,21 @@
+[package]
+name = "androidhub"
+version = "0.4.11"
+description = "AndroidHub Desktop Manager"
+authors = ["androidhub"]
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+androidhub-core = { path = "../../../crates/androidhub-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tokio = { version = "1", features = ["full"] }
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

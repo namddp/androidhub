@@ -1,0 +1,6 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/androidhub-core",
+    "apps/desktop/src-tauri",
+]
