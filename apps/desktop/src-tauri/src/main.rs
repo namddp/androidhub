@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use androidhub_core::{adb, api, db, mcp, phones, profiles, proxies, AppState};
+use androidhub_core::{
+    adb, api, db, mcp, phone_apps, phones, profiles, proxies, qemu_runner, window_sync, AppState,
+};
 use serde_json::{json, Value};
 use tauri::State;
 
@@ -78,12 +80,15 @@ fn phone_create(
     adb_serial: Option<String>,
     country: Option<String>,
     proxy: Option<String>,
+    folder: Option<String>,
+    tags: Option<String>,
+    notes: Option<String>,
 ) -> Result<phones::PhoneProfile, String> {
     let preset_val = preset.as_deref().unwrap_or("poco-f6");
     let runtime_val = runtime.as_deref().unwrap_or("avd");
     let mut created = {
         let conn = state.db.lock().unwrap();
-        phones::create_phone(
+        let p = phones::create_phone(
             &conn,
             &name,
             preset_val,
@@ -91,6 +96,24 @@ fn phone_create(
             adb_serial.as_deref().unwrap_or(""),
             country.as_deref().unwrap_or("JP"),
             proxy.as_deref().unwrap_or(""),
+        )?;
+        phones::update_phone_meta(
+            &conn,
+            &p.id,
+            phones::PhoneUpdateMeta {
+                name: None,
+                preset: None,
+                country: None,
+                locale: None,
+                timezone: None,
+                carrier: None,
+                proxy: None,
+                folder,
+                tags,
+                notes,
+                gps_lat: None,
+                gps_lon: None,
+            },
         )?
     };
 
@@ -100,8 +123,19 @@ fn phone_create(
         phones::set_phone_serial(&conn, &created.id, &avd_name)?;
         created.adb_serial = avd_name;
     }
-    let _ = phones::generate_phone_identity(&state.data_root, &created);
+    let conn = state.db.lock().unwrap();
+    let _ = phones::generate_phone_identity(&conn, &state.data_root, &created);
     Ok(created)
+}
+
+#[tauri::command]
+fn phone_update(
+    state: State<AppState>,
+    id: String,
+    meta: phones::PhoneUpdateMeta,
+) -> Result<phones::PhoneProfile, String> {
+    let conn = state.db.lock().unwrap();
+    phones::update_phone_meta(&conn, &id, meta)
 }
 
 #[tauri::command]
@@ -138,13 +172,148 @@ fn phone_delete(state: State<AppState>, id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn phones_batch_action(
+    state: State<AppState>,
+    ids: Vec<String>,
+    action: String,
+) -> Result<usize, String> {
+    let conn = state.db.lock().unwrap();
+    let mut running = state.running_phones.lock().unwrap();
+    let all = phones::list_phones(&conn)?;
+    let mut count = 0usize;
+    for id in ids {
+        if let Some(mut p) = all.iter().find(|x| x.id == id).cloned() {
+            match action.as_str() {
+                "start" => {
+                    if phones::start_phone_process(&mut p, &conn, &mut running).is_ok() {
+                        count += 1;
+                    }
+                }
+                "stop" => {
+                    if phones::stop_phone_process(&p, &conn, &mut running).is_ok() {
+                        count += 1;
+                    }
+                }
+                "delete" => {
+                    let _ = phones::stop_phone_process(&p, &conn, &mut running);
+                    phones::remove_isolated_avd(&p.adb_serial);
+                    if phones::delete_phone(&conn, &p.id).is_ok() {
+                        count += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(count)
+}
+
+#[tauri::command]
 fn phone_new_identity(state: State<AppState>, id: String) -> Result<Value, String> {
     let conn = state.db.lock().unwrap();
     let phone = phones::list_phones(&conn)?
         .into_iter()
         .find(|p| p.id == id)
         .ok_or_else(|| "Không tìm thấy điện thoại".to_string())?;
-    phones::generate_phone_identity(&state.data_root, &phone)
+    phones::generate_phone_identity(&conn, &state.data_root, &phone)
+}
+
+#[tauri::command]
+fn phone_set_gps(state: State<AppState>, id: String, lat: f64, lon: f64) -> Result<(), String> {
+    let serial = {
+        let conn = state.db.lock().unwrap();
+        let phone = phones::update_phone_meta(
+            &conn,
+            &id,
+            phones::PhoneUpdateMeta {
+                name: None,
+                preset: None,
+                country: None,
+                locale: None,
+                timezone: None,
+                carrier: None,
+                proxy: None,
+                folder: None,
+                tags: None,
+                notes: None,
+                gps_lat: Some(lat),
+                gps_lon: Some(lon),
+            },
+        )?;
+        adb::resolve_online_serial(&phone.runtime, &phone.adb_serial).ok()
+    };
+    if let Some(s) = serial {
+        let _ = adb::adb_set_gps(&s, lat, lon);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn phone_follow_network(state: State<AppState>, id: String) -> Result<phones::PhoneProfile, String> {
+    let (proxy_url, phone_runtime, phone_serial) = {
+        let conn = state.db.lock().unwrap();
+        let phone = phones::list_phones(&conn)?
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| "Không tìm thấy điện thoại".to_string())?;
+        (phone.proxy, phone.runtime, phone.adb_serial)
+    };
+
+    let conn = state.db.lock().unwrap();
+    let proxies_list = proxies::list_proxies(&conn)?;
+    let matched = proxies_list.into_iter().find(|px| {
+        proxy_url.contains(&format!("{}:{}", px.host, px.port))
+    });
+
+    let updated = if let Some(px) = matched {
+        let check = if px.country.is_empty() {
+            proxies::check_proxy_tcp(&conn, &px.id).ok()
+        } else {
+            None
+        };
+        let country = check
+            .as_ref()
+            .map(|c| c.country.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| if px.country.is_empty() { None } else { Some(px.country) })
+            .unwrap_or_else(|| "JP".into());
+        let (def_loc, def_tz, def_car, def_lat, def_lon) = phones::country_defaults(&country);
+        let tz = check
+            .as_ref()
+            .map(|c| c.timezone.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| if px.timezone.is_empty() { None } else { Some(px.timezone) })
+            .unwrap_or_else(|| def_tz.into());
+        let lat = check.as_ref().map(|c| c.lat).filter(|v| *v != 0.0).unwrap_or(def_lat);
+        let lon = check.as_ref().map(|c| c.lon).filter(|v| *v != 0.0).unwrap_or(def_lon);
+
+        phones::update_phone_meta(
+            &conn,
+            &id,
+            phones::PhoneUpdateMeta {
+                name: None,
+                preset: None,
+                country: Some(country),
+                locale: Some(def_loc.into()),
+                timezone: Some(tz.clone()),
+                carrier: Some(def_car.into()),
+                proxy: None,
+                folder: None,
+                tags: None,
+                notes: None,
+                gps_lat: Some(lat),
+                gps_lon: Some(lon),
+            },
+        )?
+    } else {
+        return Err("Hãy gắn Proxy HTTP và Kiểm tra Proxy trước để khớp vùng tự động.".to_string());
+    };
+
+    if let Ok(serial) = adb::resolve_online_serial(&phone_runtime, &phone_serial) {
+        let _ = adb::adb_set_gps(&serial, updated.gps_lat, updated.gps_lon);
+        let _ = adb::adb_set_timezone(&serial, &updated.timezone);
+    }
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -204,6 +373,107 @@ fn adb_install_apk(state: State<AppState>, id: String, apk_path: String) -> Resu
 }
 
 #[tauri::command]
+fn phone_apps_list(state: State<AppState>) -> Result<Vec<phone_apps::PhoneApp>, String> {
+    let conn = state.db.lock().unwrap();
+    phone_apps::list_apps(&conn)
+}
+
+#[tauri::command]
+fn phone_app_add(
+    state: State<AppState>,
+    apk_path: String,
+    name: Option<String>,
+) -> Result<phone_apps::PhoneApp, String> {
+    let conn = state.db.lock().unwrap();
+    phone_apps::add_apk(&conn, &state.data_root, &apk_path, name.as_deref())
+}
+
+#[tauri::command]
+fn phone_app_delete(state: State<AppState>, id: String) -> Result<(), String> {
+    let conn = state.db.lock().unwrap();
+    phone_apps::delete_app(&conn, &id)
+}
+
+#[tauri::command]
+fn phone_app_install_many(
+    state: State<AppState>,
+    app_id: String,
+    phone_ids: Vec<String>,
+) -> Result<usize, String> {
+    let (apk_path, targets) = {
+        let conn = state.db.lock().unwrap();
+        let app = phone_apps::list_apps(&conn)?
+            .into_iter()
+            .find(|a| a.id == app_id)
+            .ok_or_else(|| "Không tìm thấy APK trong kho".to_string())?;
+        let all_phones = phones::list_phones(&conn)?;
+        let matched: Vec<phones::PhoneProfile> = all_phones
+            .into_iter()
+            .filter(|p| phone_ids.contains(&p.id))
+            .collect();
+        (app.apk_path, matched)
+    };
+    let mut ok = 0usize;
+    for p in targets {
+        if let Ok(serial) = adb::resolve_online_serial(&p.runtime, &p.adb_serial) {
+            if phone_apps::install_app_on_serial(&serial, &apk_path).is_ok() {
+                ok += 1;
+            }
+        }
+    }
+    Ok(ok)
+}
+
+#[tauri::command]
+fn sync_windows() -> Vec<window_sync::WindowItem> {
+    window_sync::list_phone_windows()
+}
+
+#[tauri::command]
+fn sync_arrange(columns: Option<i32>) -> Result<usize, String> {
+    window_sync::arrange_phone_windows(columns.unwrap_or(3))
+}
+
+#[tauri::command]
+fn sync_action(
+    state: State<AppState>,
+    phone_ids: Vec<String>,
+    action: String,
+    value: String,
+) -> Result<usize, String> {
+    let all_phones = {
+        let conn = state.db.lock().unwrap();
+        phones::list_phones(&conn)?
+    };
+    let mut ok = 0usize;
+    for p in all_phones.into_iter().filter(|x| phone_ids.contains(&x.id)) {
+        if let Ok(serial) = adb::resolve_online_serial(&p.runtime, &p.adb_serial) {
+            let res = match action.as_str() {
+                "key" => adb::adb_key(&serial, &value),
+                "text" => adb::adb_text(&serial, &value),
+                "open-url" => adb::adb_open_url(&serial, &value),
+                "tap" => {
+                    let parts: Vec<i32> = value
+                        .split(',')
+                        .filter_map(|v| v.trim().parse().ok())
+                        .collect();
+                    if parts.len() == 2 {
+                        adb::adb_tap(&serial, parts[0], parts[1])
+                    } else {
+                        Err("Tọa độ tap không hợp lệ".into())
+                    }
+                }
+                _ => Err("Lệnh không hỗ trợ".into()),
+            };
+            if res.is_ok() {
+                ok += 1;
+            }
+        }
+    }
+    Ok(ok)
+}
+
+#[tauri::command]
 fn proxies_list(state: State<AppState>) -> Result<Vec<proxies::ProxyEntry>, String> {
     let conn = state.db.lock().unwrap();
     proxies::list_proxies(&conn)
@@ -241,6 +511,11 @@ fn proxy_delete(state: State<AppState>, id: String) -> Result<(), String> {
 fn proxy_check(state: State<AppState>, id: String) -> Result<proxies::ProxyCheckResult, String> {
     let conn = state.db.lock().unwrap();
     proxies::check_proxy_tcp(&conn, &id)
+}
+
+#[tauri::command]
+fn vm_environment_status() -> qemu_runner::VmEnvironmentStatus {
+    qemu_runner::inspect_vm_environment()
 }
 
 #[tauri::command]
@@ -294,10 +569,14 @@ fn main() {
             phones_list,
             phone_presets,
             phone_create,
+            phone_update,
             phone_start,
             phone_stop,
             phone_delete,
+            phones_batch_action,
             phone_new_identity,
+            phone_set_gps,
+            phone_follow_network,
             adb_devices,
             adb_screenshot,
             adb_info,
@@ -306,10 +585,18 @@ fn main() {
             adb_text,
             adb_open_url,
             adb_install_apk,
+            phone_apps_list,
+            phone_app_add,
+            phone_app_delete,
+            phone_app_install_many,
+            sync_windows,
+            sync_arrange,
+            sync_action,
             proxies_list,
             proxy_add,
             proxy_delete,
             proxy_check,
+            vm_environment_status,
             api_settings,
             regenerate_token,
             open_data_folder,

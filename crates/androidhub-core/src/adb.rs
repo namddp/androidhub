@@ -311,6 +311,37 @@ pub fn adb_emu_kill(serial: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn adb_set_gps(serial: &str, lat: f64, lon: f64) -> Result<(), String> {
+    if serial.starts_with("emulator-") {
+        let adb = find_adb()?;
+        let out = hidden_command(&adb)
+            .args(["-s", serial, "emu", "geo", "fix", &lon.to_string(), &lat.to_string()])
+            .output()
+            .map_err(|e| format!("Lỗi đặt GPS: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        return Ok(());
+    }
+    adb_shell(
+        serial,
+        &[
+            "settings",
+            "put",
+            "secure",
+            "mock_location_coords",
+            &format!("{lat},{lon}"),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn adb_set_timezone(serial: &str, timezone: &str) -> Result<(), String> {
+    let _ = adb_shell(serial, &["setprop", "persist.sys.timezone", timezone]);
+    let _ = adb_shell(serial, &["service", "call", "alarm", "3", "s16", timezone]);
+    Ok(())
+}
+
 pub fn kill_pid(pid: u32) {
     #[cfg(windows)]
     {

@@ -3,9 +3,12 @@ pub mod api;
 pub mod credentials;
 pub mod db;
 pub mod mcp;
+pub mod phone_apps;
 pub mod phones;
 pub mod profiles;
 pub mod proxies;
+pub mod qemu_runner;
+pub mod window_sync;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -51,7 +54,6 @@ impl AppState {
 
         let db_path = root.join("androidhub.sqlite3");
         let conn = db::open_and_migrate(&db_path).map_err(|e| e.to_string())?;
-        // Reset stale states on fresh startup; real online status is synced on demand
         let _ = conn.execute("UPDATE profiles SET state = 'stopped' WHERE state = 'running'", []);
         let _ = conn.execute("UPDATE phones SET state = 'stopped' WHERE state = 'running'", []);
 
@@ -87,22 +89,42 @@ mod tests {
         let state = AppState::init(Some(tmp.clone())).expect("init state");
         let conn = state.db.lock().unwrap();
 
-        // API token created & regeneratable
         let tok1 = db::get_api_token(&conn).expect("get token");
         assert!(tok1.starts_with("ah_"));
         let tok2 = db::regenerate_api_token(&conn).expect("regen token");
         assert_ne!(tok1, tok2);
 
-        // Phone CRUD & identity
         let phone = phones::create_phone(&conn, "Test POCO", "poco-f6", "avd", "ah_test1", "JP", "")
             .expect("create phone");
-        let id_info = phones::generate_phone_identity(&tmp, &phone).expect("gen identity");
+        let id_info = phones::generate_phone_identity(&conn, &tmp, &phone).expect("gen identity");
         assert!(id_info.get("imei").is_some());
+
+        let updated = phones::update_phone_meta(
+            &conn,
+            &phone.id,
+            phones::PhoneUpdateMeta {
+                name: Some("POCO Updated".into()),
+                preset: None,
+                country: Some("VN".into()),
+                locale: None,
+                timezone: None,
+                carrier: Some("Viettel".into()),
+                proxy: None,
+                folder: Some("tiktok-vn".into()),
+                tags: Some("[\"vip\"]".into()),
+                notes: Some("test note".into()),
+                gps_lat: Some(21.0278),
+                gps_lon: Some(105.8342),
+            },
+        )
+        .expect("update meta");
+        assert_eq!(updated.name, "POCO Updated");
+        assert_eq!(updated.folder, "tiktok-vn");
+
         assert_eq!(phones::list_phones(&conn).unwrap().len(), 1);
         phones::delete_phone(&conn, &phone.id).unwrap();
         assert_eq!(phones::list_phones(&conn).unwrap().len(), 0);
 
-        // Profile CRUD & ZIP backup
         let prof = profiles::create_profile(&conn, "Work Chrome", "work", "").expect("create profile");
         let prof_dir = tmp.join("profiles").join(&prof.id);
         std::fs::create_dir_all(&prof_dir).unwrap();
@@ -112,12 +134,25 @@ mod tests {
         profiles::delete_profile(&conn, &prof.id).unwrap();
         assert_eq!(profiles::list_profiles(&conn).unwrap().len(), 0);
 
-        // Proxy CRUD
         let px = proxies::add_proxy(&conn, "Local Socks", "socks5", "127.0.0.1", 28000, "", "")
             .expect("add proxy");
+        let sb_path = tmp.join("proxy.json");
+        proxies::build_singbox_config(&sb_path, 28000, "socks5", "127.0.0.1", 1080, "", "").unwrap();
+        assert!(sb_path.exists());
         assert_eq!(proxies::list_proxies(&conn).unwrap().len(), 1);
         proxies::delete_proxy(&conn, &px.id).unwrap();
         assert_eq!(proxies::list_proxies(&conn).unwrap().len(), 0);
+
+        let qemu_args = qemu_runner::build_qemu_launch_args(
+            &tmp,
+            &tmp.join("p1"),
+            6300,
+            30100,
+            "poco-f6",
+            "SER123",
+            "a6:e8:d2:7e:b0:f4",
+        );
+        assert!(qemu_args.contains(&"whpx".to_string()));
 
         drop(conn);
         let _ = std::fs::remove_dir_all(&tmp);

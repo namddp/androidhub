@@ -16,97 +16,139 @@ pub fn open_and_migrate(path: &Path) -> Result<Connection> {
         "
         BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS proxy_secrets (
-                account TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS profiles (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                folder TEXT DEFAULT '',
-                tags TEXT DEFAULT '[]',
-                notes TEXT DEFAULT '',
-                color TEXT DEFAULT '',
-                muted INTEGER DEFAULT 0,
-                cloud INTEGER DEFAULT 0,
-                proxy TEXT DEFAULT '',
-                proxy_password TEXT DEFAULT '',
-                has_password INTEGER DEFAULT 0,
-                saved_proxy TEXT DEFAULT '',
-                proxy_rotation_count INTEGER DEFAULT 0,
-                proxy_rotation_next INTEGER DEFAULT 0,
-                proxy_rotation_label TEXT DEFAULT '',
-                hardware TEXT DEFAULT '{}',
-                draft INTEGER DEFAULT 0,
-                revision INTEGER DEFAULT 1,
-                deleted INTEGER DEFAULT 0,
-                data_version INTEGER DEFAULT 1,
-                browser_version TEXT DEFAULT '134',
-                last_opened_at TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                state TEXT DEFAULT 'stopped',
-                progress INTEGER DEFAULT 0,
-                recovered INTEGER DEFAULT 0,
-                window_hidden INTEGER DEFAULT 0,
-                error TEXT DEFAULT '',
-                plaintext_cookies TEXT DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS phones (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                preset TEXT DEFAULT 'lab-c',
-                platform TEXT DEFAULT 'android14',
-                runtime TEXT DEFAULT 'adb',
-                adb_serial TEXT DEFAULT '',
-                country TEXT DEFAULT 'JP',
-                locale TEXT DEFAULT 'ja-JP',
-                timezone TEXT DEFAULT 'Asia/Tokyo',
-                carrier TEXT DEFAULT 'NTT DOCOMO',
-                proxy TEXT DEFAULT '',
-                state TEXT DEFAULT 'stopped',
-                deleted INTEGER DEFAULT 0,
-                muted INTEGER DEFAULT 0,
-                rest_mode INTEGER DEFAULT 0,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS proxies (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                protocol TEXT DEFAULT 'socks5',
-                host TEXT NOT NULL,
-                port INTEGER NOT NULL,
-                username TEXT DEFAULT '',
-                exit_ip TEXT DEFAULT '',
-                country TEXT DEFAULT '',
-                timezone TEXT DEFAULT '',
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS backups (
-                id TEXT PRIMARY KEY,
-                profile_id TEXT NOT NULL,
-                file_path TEXT NOT NULL,
-                size_bytes INTEGER DEFAULT 0,
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS logs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                level TEXT NOT NULL,
-                source TEXT NOT NULL,
-                message TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            PRAGMA user_version = 12;
-            COMMIT;
-            ",
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS proxy_secrets (
+            account TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS profiles (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            folder TEXT DEFAULT '',
+            tags TEXT DEFAULT '[]',
+            notes TEXT DEFAULT '',
+            color TEXT DEFAULT '',
+            muted INTEGER DEFAULT 0,
+            cloud INTEGER DEFAULT 0,
+            proxy TEXT DEFAULT '',
+            proxy_password TEXT DEFAULT '',
+            has_password INTEGER DEFAULT 0,
+            saved_proxy TEXT DEFAULT '',
+            proxy_rotation_count INTEGER DEFAULT 0,
+            proxy_rotation_next INTEGER DEFAULT 0,
+            proxy_rotation_label TEXT DEFAULT '',
+            hardware TEXT DEFAULT '{}',
+            draft INTEGER DEFAULT 0,
+            revision INTEGER DEFAULT 1,
+            deleted INTEGER DEFAULT 0,
+            data_version INTEGER DEFAULT 1,
+            browser_version TEXT DEFAULT 'Chromium',
+            last_opened_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            state TEXT DEFAULT 'stopped',
+            progress INTEGER DEFAULT 0,
+            recovered INTEGER DEFAULT 0,
+            window_hidden INTEGER DEFAULT 0,
+            error TEXT DEFAULT '',
+            plaintext_cookies TEXT DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS phones (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            preset TEXT DEFAULT 'poco-f6',
+            platform TEXT DEFAULT 'android15',
+            runtime TEXT DEFAULT 'avd',
+            adb_serial TEXT DEFAULT '',
+            country TEXT DEFAULT 'JP',
+            locale TEXT DEFAULT 'ja-JP',
+            timezone TEXT DEFAULT 'Asia/Tokyo',
+            carrier TEXT DEFAULT 'NTT DOCOMO',
+            proxy TEXT DEFAULT '',
+            state TEXT DEFAULT 'stopped',
+            deleted INTEGER DEFAULT 0,
+            muted INTEGER DEFAULT 0,
+            rest_mode INTEGER DEFAULT 0,
+            folder TEXT DEFAULT '',
+            tags TEXT DEFAULT '[]',
+            notes TEXT DEFAULT '',
+            gps_lat REAL DEFAULT 35.6762,
+            gps_lon REAL DEFAULT 139.6503,
+            sim_json TEXT DEFAULT '{}',
+            proxy_rotation TEXT DEFAULT '[]',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS phone_apps (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            package_name TEXT DEFAULT '',
+            apk_path TEXT NOT NULL,
+            size_bytes INTEGER DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS proxies (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            protocol TEXT DEFAULT 'http',
+            host TEXT NOT NULL,
+            port INTEGER NOT NULL,
+            username TEXT DEFAULT '',
+            exit_ip TEXT DEFAULT '',
+            country TEXT DEFAULT '',
+            timezone TEXT DEFAULT '',
+            lat REAL DEFAULT 0.0,
+            lon REAL DEFAULT 0.0,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS backups (
+            id TEXT PRIMARY KEY,
+            profile_id TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            size_bytes INTEGER DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            level TEXT NOT NULL,
+            source TEXT NOT NULL,
+            message TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        PRAGMA user_version = 13;
+        COMMIT;
+        ",
     )?;
+
+    ensure_column(&conn, "phones", "folder", "TEXT DEFAULT ''")?;
+    ensure_column(&conn, "phones", "tags", "TEXT DEFAULT '[]'")?;
+    ensure_column(&conn, "phones", "notes", "TEXT DEFAULT ''")?;
+    ensure_column(&conn, "phones", "gps_lat", "REAL DEFAULT 35.6762")?;
+    ensure_column(&conn, "phones", "gps_lon", "REAL DEFAULT 139.6503")?;
+    ensure_column(&conn, "phones", "sim_json", "TEXT DEFAULT '{}'")?;
+    ensure_column(&conn, "phones", "proxy_rotation", "TEXT DEFAULT '[]'")?;
+    ensure_column(&conn, "proxies", "lat", "REAL DEFAULT 0.0")?;
+    ensure_column(&conn, "proxies", "lon", "REAL DEFAULT 0.0")?;
 
     ensure_default_settings(&conn)?;
     Ok(conn)
+}
+
+fn ensure_column(conn: &Connection, table: &str, col: &str, typedef: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .collect();
+    if !cols.iter().any(|c| c == col) {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {col} {typedef}"),
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 fn ensure_default_settings(conn: &Connection) -> Result<()> {

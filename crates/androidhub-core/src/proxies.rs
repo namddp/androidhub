@@ -1,6 +1,9 @@
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -15,6 +18,8 @@ pub struct ProxyEntry {
     pub exit_ip: String,
     pub country: String,
     pub timezone: String,
+    pub lat: f64,
+    pub lon: f64,
     pub created_at: String,
 }
 
@@ -23,13 +28,18 @@ pub struct ProxyCheckResult {
     pub id: String,
     pub ok: bool,
     pub latency_ms: u128,
+    pub exit_ip: String,
+    pub country: String,
+    pub timezone: String,
+    pub lat: f64,
+    pub lon: f64,
     pub detail: String,
 }
 
 pub fn list_proxies(conn: &Connection) -> Result<Vec<ProxyEntry>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, name, protocol, host, port, username, exit_ip, country, timezone, created_at
+            "SELECT id, name, protocol, host, port, username, exit_ip, country, timezone, lat, lon, created_at
              FROM proxies ORDER BY created_at DESC",
         )
         .map_err(|e| e.to_string())?;
@@ -45,7 +55,9 @@ pub fn list_proxies(conn: &Connection) -> Result<Vec<ProxyEntry>, String> {
                 exit_ip: row.get(6)?,
                 country: row.get(7)?,
                 timezone: row.get(8)?,
-                created_at: row.get(9)?,
+                lat: row.get::<_, f64>(9).unwrap_or(0.0),
+                lon: row.get::<_, f64>(10).unwrap_or(0.0),
+                created_at: row.get(11)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -94,6 +106,8 @@ pub fn add_proxy(
         exit_ip: String::new(),
         country: String::new(),
         timezone: String::new(),
+        lat: 0.0,
+        lon: 0.0,
         created_at: now,
     })
 }
@@ -121,25 +135,116 @@ pub fn check_proxy_tcp(conn: &Connection, id: &str) -> Result<ProxyCheckResult, 
         .ok_or_else(|| "Không tìm thấy địa chỉ IP".to_string())?;
 
     match TcpStream::connect_timeout(&addr, Duration::from_secs(4)) {
-        Ok(_) => {
+        Ok(mut stream) => {
             let latency_ms = start.elapsed().as_millis();
-            let ip_str = addr.ip().to_string();
+            let mut exit_ip = addr.ip().to_string();
+            let mut country = String::new();
+            let mut timezone = String::new();
+            let mut lat = 0.0_f64;
+            let mut lon = 0.0_f64;
+
+            // Try querying ip-api.com via HTTP proxy if protocol is http
+            if proxy.protocol == "http" {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+                let req = "GET http://ip-api.com/json/?fields=status,countryCode,timezone,lat,lon,query HTTP/1.1\r\nHost: ip-api.com\r\nConnection: close\r\n\r\n";
+                if stream.write_all(req.as_bytes()).is_ok() {
+                    let mut buf = String::new();
+                    let _ = stream.read_to_string(&mut buf);
+                    if let Some((_, body)) = buf.split_once("\r\n\r\n") {
+                        if let Ok(v) = serde_json::from_str::<Value>(body.trim()) {
+                            if v.get("status").and_then(|s| s.as_str()) == Some("success") {
+                                exit_ip = v["query"].as_str().unwrap_or(&exit_ip).to_string();
+                                country = v["countryCode"].as_str().unwrap_or("").to_string();
+                                timezone = v["timezone"].as_str().unwrap_or("").to_string();
+                                lat = v["lat"].as_f64().unwrap_or(0.0);
+                                lon = v["lon"].as_f64().unwrap_or(0.0);
+                            }
+                        }
+                    }
+                }
+            }
+
             let _ = conn.execute(
-                "UPDATE proxies SET exit_ip = ?1 WHERE id = ?2",
-                params![ip_str, id],
+                "UPDATE proxies SET exit_ip = ?1, country = ?2, timezone = ?3, lat = ?4, lon = ?5 WHERE id = ?6",
+                params![exit_ip, country, timezone, lat, lon, id],
             );
+
+            let region_info = if country.is_empty() {
+                format!("{exit_ip}, {latency_ms} ms")
+            } else {
+                format!("{exit_ip} • {country} ({timezone}), {latency_ms} ms")
+            };
+
             Ok(ProxyCheckResult {
                 id: id.to_string(),
                 ok: true,
                 latency_ms,
-                detail: format!("Kết nối OK ({ip_str}, {latency_ms} ms)"),
+                exit_ip,
+                country,
+                timezone,
+                lat,
+                lon,
+                detail: format!("Kết nối OK ({region_info})"),
             })
         }
         Err(e) => Ok(ProxyCheckResult {
             id: id.to_string(),
             ok: false,
             latency_ms: start.elapsed().as_millis(),
+            exit_ip: String::new(),
+            country: String::new(),
+            timezone: String::new(),
+            lat: 0.0,
+            lon: 0.0,
             detail: format!("Không kết nối được: {e}"),
         }),
     }
+}
+
+pub fn build_singbox_config(
+    out_path: &Path,
+    inbound_port: u16,
+    protocol: &str,
+    server: &str,
+    server_port: u16,
+    username: &str,
+    password: &str,
+) -> Result<(), String> {
+    let outbound = if server.trim().is_empty() {
+        json!({ "type": "direct", "tag": "proxy" })
+    } else {
+        let mut obj = json!({
+            "type": if protocol == "socks5" { "socks" } else { "http" },
+            "tag": "proxy",
+            "server": server,
+            "server_port": server_port,
+        });
+        if !username.is_empty() {
+            obj["username"] = json!(username);
+            obj["password"] = json!(password);
+        }
+        obj
+    };
+
+    let cfg = json!({
+        "log": { "level": "warn" },
+        "inbounds": [
+            {
+                "type": "mixed",
+                "tag": "mixed-in",
+                "listen": "127.0.0.1",
+                "listen_port": inbound_port
+            }
+        ],
+        "outbounds": [
+            outbound,
+            { "type": "direct", "tag": "direct" }
+        ]
+    });
+
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(out_path, serde_json::to_string_pretty(&cfg).unwrap())
+        .map_err(|e| e.to_string())
 }

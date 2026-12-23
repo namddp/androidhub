@@ -1,4 +1,4 @@
-use crate::{adb, db, phones, profiles, proxies, AppState, OperationStatus};
+use crate::{adb, db, phone_apps, phones, profiles, proxies, qemu_runner, window_sync, AppState, OperationStatus};
 use axum::{
     extract::{Path, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -31,6 +31,10 @@ pub async fn serve_local_api(state: AppState, port: u16) {
         .route("/v1/phones/{id}/adb/text", post(adb_text_api))
         .route("/v1/phones/{id}/adb/key", post(adb_key_api))
         .route("/v1/phones/{id}/adb/open-url", post(adb_open_url_api))
+        .route("/v1/phones/{id}/gps", post(set_gps_api))
+        .route("/v1/sync/arrange", post(sync_arrange_api))
+        .route("/v1/phone-apps", get(list_phone_apps_api))
+        .route("/v1/vm/status", get(vm_status_api))
         .layer(middleware::from_fn_with_state(state.clone(), auth_guard))
         .with_state(state);
 
@@ -325,4 +329,43 @@ async fn adb_open_url_api(
         Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
     }
+}
+
+#[derive(Deserialize)]
+struct GpsReq {
+    lat: f64,
+    lon: f64,
+}
+
+async fn set_gps_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<GpsReq>,
+) -> impl IntoResponse {
+    match find_phone_serial(&state, &id).and_then(|s| adb::adb_set_gps(&s, req.lat, req.lon)) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct ArrangeReq {
+    columns: Option<i32>,
+}
+
+async fn sync_arrange_api(Json(req): Json<ArrangeReq>) -> impl IntoResponse {
+    match window_sync::arrange_phone_windows(req.columns.unwrap_or(3)) {
+        Ok(n) => (StatusCode::OK, Json(json!({ "ok": true, "arranged": n }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+async fn list_phone_apps_api(State(state): State<AppState>) -> Json<Value> {
+    let conn = state.db.lock().unwrap();
+    let apps = phone_apps::list_apps(&conn).unwrap_or_default();
+    Json(json!({ "apps": apps }))
+}
+
+async fn vm_status_api() -> Json<Value> {
+    Json(json!(qemu_runner::inspect_vm_environment()))
 }
