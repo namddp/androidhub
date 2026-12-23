@@ -1,4 +1,4 @@
-use crate::{adb, qemu_runner};
+use crate::{adb, phone_runtime, qemu_runner};
 use rand::Rng;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -451,6 +451,7 @@ pub fn start_phone_process_with_proxy(
             set_phone_state(conn, &phone.id, "running")?;
             return Ok(());
         }
+        phone_runtime::sync_avd_modem_operator(phone);
         let (emu, sdk_root) = adb::find_emulator()?;
         let mut cmd = adb::hidden_command(&emu);
         cmd.env("ANDROID_SDK_ROOT", &sdk_root)

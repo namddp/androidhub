@@ -337,6 +337,7 @@ pub fn adb_set_gps(serial: &str, lat: f64, lon: f64) -> Result<(), String> {
 }
 
 pub fn adb_set_timezone(serial: &str, timezone: &str) -> Result<(), String> {
+    let _ = adb_shell(serial, &["settings", "put", "global", "auto_time_zone", "0"]);
     let _ = adb_shell(serial, &["setprop", "persist.sys.timezone", timezone]);
     let _ = adb_shell(serial, &["service", "call", "alarm", "3", "s16", timezone]);
     Ok(())

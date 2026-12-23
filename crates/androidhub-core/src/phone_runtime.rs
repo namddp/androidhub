@@ -129,8 +129,6 @@ struct PresetProps {
     display_id: &'static str,
     flavor: &'static str,
     incremental: &'static str,
-    release: &'static str,
-    sdk: &'static str,
     sec_patch: &'static str,
     baseband: &'static str,
 }
@@ -153,8 +151,6 @@ fn get_preset_props(preset: &str) -> PresetProps {
             display_id: "UKQ1.240116.001",
             flavor: "peridot_global-user",
             incremental: "V816.0.12.0.UNPMIXM",
-            release: "14",
-            sdk: "34",
             sec_patch: "2024-11-01",
             baseband: ".1-00137-PINEAPPLE_GEN_PACK-1.58652.8.62031.3",
         },
@@ -174,8 +170,6 @@ fn get_preset_props(preset: &str) -> PresetProps {
             display_id: "UP1A.231005.007",
             flavor: "dm3qxxx-user",
             incremental: "S918BXXS8CYBD",
-            release: "14",
-            sdk: "34",
             sec_patch: "2025-03-01",
             baseband: "S918BXXS8CYBD",
         },
@@ -195,24 +189,59 @@ fn get_preset_props(preset: &str) -> PresetProps {
             display_id: "UP1A.231005.007",
             flavor: "a52xqxx-user",
             incremental: "A526BXXS8GXE1",
-            release: "14",
-            sdk: "34",
             sec_patch: "2024-05-01",
             baseband: "A526BXXS8GXE1",
         },
     }
 }
 
-fn apply_identity_with_resetprop(data_root: &PathBuf, serial: &str, phone: &phones::PhoneProfile) {
-    let Ok(adb_bin) = adb::find_adb() else {
+pub fn sync_avd_modem_operator(phone: &phones::PhoneProfile) {
+    if phone.runtime != "avd" || phone.adb_serial.trim().is_empty() {
         return;
+    }
+    let Ok(user_profile) = std::env::var("USERPROFILE") else {
+        return;
+    };
+    let num_xml = PathBuf::from(user_profile)
+        .join(".android")
+        .join("avd")
+        .join(format!("{}.avd", phone.adb_serial))
+        .join("modem_simulator")
+        .join("etc")
+        .join("modem_simulator")
+        .join("files")
+        .join("numeric_operator.xml");
+    if !num_xml.exists() {
+        return;
+    }
+    let sim: Value = serde_json::from_str(&phone.sim_json).unwrap_or(Value::Null);
+    let mcc = sim.get("mcc").and_then(|v| v.as_str()).unwrap_or("440");
+    let mnc = sim.get("mnc").and_then(|v| v.as_str()).unwrap_or("10");
+    let op_name = sim.get("operator_name").and_then(|v| v.as_str()).unwrap_or(&phone.carrier);
+    let short_tag: String = op_name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let content = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+<resources xmlns:xliff=\"urn:oasis:names:tc:xliff:document:1.2\">\n\
+    <add-resource name=\"numeric_to_operator\" type=\"array\"/>\n\
+    <string-array name=\"numeric_to_operator\">\n\
+        <item numeric=\"310260\">{op_name}={short_tag}</item>\n\
+        <item numeric=\"{mcc}{mnc}\">{op_name}={short_tag}</item>\n\
+    </string-array>\n\
+</resources>\n"
+    );
+    let _ = std::fs::write(num_xml, content);
+}
+
+fn apply_identity_with_resetprop(data_root: &PathBuf, serial: &str, phone: &phones::PhoneProfile) -> bool {
+    let Ok(adb_bin) = adb::find_adb() else {
+        return false;
     };
     let _ = adb::hidden_command(&adb_bin).args(["-s", serial, "root"]).output();
     std::thread::sleep(std::time::Duration::from_millis(800));
 
     let resetprop_local = PathBuf::from(r"F:\AndroidHubData\bin\resetprop");
     if !resetprop_local.exists() {
-        return;
+        return false;
     }
 
     let _ = adb::hidden_command(&adb_bin)
@@ -225,7 +254,6 @@ fn apply_identity_with_resetprop(data_root: &PathBuf, serial: &str, phone: &phon
     lines.push("RP=/data/local/tmp/resetprop".to_string());
     lines.push("chmod 755 $RP".to_string());
 
-    // Spoof all partitions uniformly so no partition leaks Google/sdk_gphone64
     let partitions = ["", ".system", ".vendor", ".odm", ".product", ".system_ext", ".bootimage", ".system_dlkm", ".vendor_dlkm"];
     for part in partitions {
         lines.push(format!("$RP ro.product{part}.manufacturer '{}'", p.mfg));
@@ -234,23 +262,33 @@ fn apply_identity_with_resetprop(data_root: &PathBuf, serial: &str, phone: &phon
         lines.push(format!("$RP ro.product{part}.device '{}'", p.device));
         lines.push(format!("$RP ro.product{part}.name '{}'", p.name));
     }
-    let fp_parts = ["ro.build.fingerprint", "ro.product.build.fingerprint", "ro.system.build.fingerprint", "ro.vendor.build.fingerprint", "ro.odm.build.fingerprint", "ro.bootimage.build.fingerprint", "ro.system_dlkm.build.fingerprint", "ro.system_ext.build.fingerprint", "ro.vendor_dlkm.build.fingerprint"];
+    let fp_parts = [
+        "ro.build.fingerprint",
+        "ro.product.build.fingerprint",
+        "ro.system.build.fingerprint",
+        "ro.vendor.build.fingerprint",
+        "ro.odm.build.fingerprint",
+        "ro.bootimage.build.fingerprint",
+        "ro.system_dlkm.build.fingerprint",
+        "ro.system_ext.build.fingerprint",
+        "ro.vendor_dlkm.build.fingerprint",
+    ];
     for fp in fp_parts {
         lines.push(format!("$RP {fp} '{}'", p.fingerprint));
     }
 
+    // Keep ro.hardware.egl=emulation & gralloc/vulkan=ranchu so RenderThread stays 100% stable
     let static_kv = [
         ("ro.product.board", p.board),
         ("ro.board.platform", p.platform),
         ("ro.soc.manufacturer", p.soc_mfg),
         ("ro.soc.model", p.soc_model),
         ("ro.hardware", "qcom"),
-        ("ro.boot.hardware", "qcom"),
-        ("ro.hardware.egl", "adreno"),
-        ("ro.hardware.vulkan", "adreno"),
-        ("ro.boot.hardware.vulkan", "adreno"),
-        ("ro.hardware.gralloc", "cros"),
-        ("ro.hardware.power", "qcom"),
+        ("ro.hardware.egl", "emulation"),
+        ("persist.graphics.egl", "emulation"),
+        ("ro.hardware.gralloc", "ranchu"),
+        ("ro.hardware.vulkan", "ranchu"),
+        ("ro.boot.hardware.vulkan", "ranchu"),
         ("ro.build.characteristics", "default"),
         ("ro.build.description", p.description),
         ("ro.build.display.id", p.display_id),
@@ -260,10 +298,6 @@ fn apply_identity_with_resetprop(data_root: &PathBuf, serial: &str, phone: &phon
         ("ro.build.type", "user"),
         ("ro.build.tags", "release-keys"),
         ("ro.build.version.incremental", p.incremental),
-        ("ro.build.version.release", p.release),
-        ("ro.build.version.release_or_codename", p.release),
-        ("ro.build.version.release_or_preview_display", p.release),
-        ("ro.build.version.sdk", p.sdk),
         ("ro.build.version.security_patch", p.sec_patch),
         ("ro.debuggable", "0"),
         ("ro.secure", "1"),
@@ -280,6 +314,8 @@ fn apply_identity_with_resetprop(data_root: &PathBuf, serial: &str, phone: &phon
     let mnc = sim.get("mnc").and_then(|v| v.as_str()).unwrap_or("10");
     let iso = phone.country.to_lowercase();
     let dev_serial = sim.get("serial").and_then(|v| v.as_str()).unwrap_or("AH7788991122");
+    let msisdn = sim.get("msisdn").and_then(|v| v.as_str()).unwrap_or("819080566607");
+    let digits_only: String = msisdn.chars().filter(|c| c.is_ascii_digit()).collect();
 
     lines.push(format!("$RP ro.serialno '{dev_serial}'"));
     lines.push(format!("$RP ro.boot.serialno '{dev_serial}'"));
@@ -293,7 +329,6 @@ fn apply_identity_with_resetprop(data_root: &PathBuf, serial: &str, phone: &phon
     lines.push(format!("$RP gsm.sim.operator.iso-country '{iso}'"));
     lines.push(format!("$RP gsm.operator.iso-country '{iso}'"));
     lines.push(format!("settings put global device_name '{}'", p.display_name));
-    lines.push("am force-stop com.android.settings".to_string());
 
     let local_script = data_root.join("phones").join(&phone.id).join("apply_identity.sh");
     if let Some(parent) = local_script.parent() {
@@ -311,7 +346,16 @@ fn apply_identity_with_resetprop(data_root: &PathBuf, serial: &str, phone: &phon
             ])
             .output();
         let _ = adb::adb_shell(serial, &["sh", "/data/local/tmp/apply_identity.sh"]);
+        if !digits_only.is_empty() {
+            let _ = adb::hidden_command(&adb_bin)
+                .args(["-s", serial, "emu", "phonenumber", &digits_only])
+                .output();
+        }
+        // Soft-restart zygote once so Build.MODEL / Build.BRAND / Build.MANUFACTURER propagate to all Java apps
+        let _ = adb::adb_shell(serial, &["setprop", "ctl.restart", "zygote"]);
+        return true;
     }
+    false
 }
 
 pub fn spawn_boot_provisioner(
@@ -340,8 +384,20 @@ pub fn spawn_boot_provisioner(
             return;
         };
 
-        apply_identity_with_resetprop(&data_root, &serial, &phone);
+        let zygote_restarted = apply_identity_with_resetprop(&data_root, &serial, &phone);
+        if zygote_restarted {
+            tokio::time::sleep(std::time::Duration::from_secs(9)).await;
+            for _ in 0..20 {
+                if let Ok(booted) = adb::adb_shell(&serial, &["getprop", "sys.boot_completed"]) {
+                    if booted.trim() == "1" {
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
 
+        // Re-apply timezone, GPS, battery, SIM alpha, animation & proxy after zygote reload
         let _ = adb::adb_set_gps(&serial, phone.gps_lat, phone.gps_lon);
         let _ = adb::adb_set_timezone(&serial, &phone.timezone);
         let batt_level = 35 + (phone.id.bytes().next().unwrap_or(17) % 50) as u8;
