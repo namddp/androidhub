@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { LayoutGrid, RefreshCw, Home, ArrowLeft, Layers, Send, Link as LinkIcon, MousePointer } from 'lucide-react';
+import { LayoutGrid, RefreshCw, Home, ArrowLeft, Layers, Send, Link as LinkIcon, MousePointer, Hand, ArrowUp, ArrowDown } from 'lucide-react';
 
 export default function SyncPanel({
   phones,
@@ -131,6 +131,19 @@ export default function SyncPanel({
             >
               <Layers className="w-3.5 h-3.5" /> Đa nhiệm đồng loạt
             </button>
+            <button
+              onClick={() => onSyncAction('human-swipe', '600,2050,600,650,350')}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 text-xs font-medium"
+              title="Vuốt cong Bezier + lệch nhịp ngẫu nhiên giữa các máy"
+            >
+              <ArrowUp className="w-3.5 h-3.5" /> Lướt lên (Bezier)
+            </button>
+            <button
+              onClick={() => onSyncAction('human-swipe', '600,700,600,2050,360')}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/35 text-cyan-300 text-xs font-medium"
+            >
+              <ArrowDown className="w-3.5 h-3.5" /> Vuốt xuống (Bezier)
+            </button>
           </div>
 
           <div className="flex gap-2">
@@ -178,10 +191,17 @@ export default function SyncPanel({
               className="flex-1 px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono"
             />
             <button
-              onClick={() => onSyncAction('tap', tapCoords)}
-              className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium flex items-center gap-1.5"
+              onClick={() => onSyncAction('human-tap', tapCoords)}
+              className="px-3.5 py-2 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/40 text-emerald-200 text-xs font-medium flex items-center gap-1.5"
+              title="Chạm người thật qua evdev MT + lệch tọa độ & lệch nhịp"
             >
-              <MousePointer className="w-3.5 h-3.5 text-emerald-400" /> Chạm (Tap)
+              <Hand className="w-3.5 h-3.5" /> Chạm người thật
+            </button>
+            <button
+              onClick={() => onSyncAction('tap', tapCoords)}
+              className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium flex items-center gap-1.5"
+            >
+              <MousePointer className="w-3.5 h-3.5 text-slate-400" /> ADB
             </button>
           </div>
         </div>

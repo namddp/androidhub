@@ -1,6 +1,6 @@
 use crate::{
-    adb, credentials, db, mcp, phone_apps, phone_runtime, phones, profiles, proxies, qemu_runner,
-    window_sync, AppState, OperationStatus,
+    adb, credentials, db, human_touch, mcp, phone_apps, phone_runtime, phones, profiles, proxies,
+    qemu_runner, window_sync, AppState, OperationStatus,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -36,6 +36,7 @@ pub async fn serve_local_api(state: AppState, preferred_port: u16) {
         .route("/v1/profiles/{id}/browser/evaluate", post(profile_browser_evaluate_api))
         .route("/v1/profiles/{id}/browser/click", post(profile_browser_click_api))
         .route("/v1/profiles/{id}/browser/type", post(profile_browser_type_api))
+        .route("/v1/profiles/{id}/browser/scroll", post(profile_browser_scroll_api))
         .route("/v1/profiles/{id}/backup", post(backup_profile_api))
         .route("/v1/profiles/{id}/copy-cookies", post(copy_profile_cookies_api))
         .route("/v1/operations/{id}", get(get_operation_api))
@@ -63,6 +64,12 @@ pub async fn serve_local_api(state: AppState, preferred_port: u16) {
         .route("/v1/phones/{id}/adb/open-app", post(adb_open_app_api))
         .route("/v1/phones/{id}/adb/force-stop", post(adb_force_stop_api))
         .route("/v1/phones/{id}/adb/clear-data", post(adb_clear_data_api))
+        .route("/v1/phones/{id}/touch/caps", get(touch_caps_api))
+        .route("/v1/phones/{id}/touch/human-tap", post(human_tap_api))
+        .route("/v1/phones/{id}/touch/human-swipe", post(human_swipe_api))
+        .route("/v1/phones/{id}/touch/long-press", post(human_long_press_api))
+        .route("/v1/phones/{id}/touch/pinch", post(human_pinch_api))
+        .route("/v1/phones/{id}/touch/human-text", post(human_text_api))
         .route("/v1/phones/{id}/gps", post(set_gps_api))
         .route("/v1/sync/arrange", post(sync_arrange_api))
         .route("/v1/phone-apps", get(list_phone_apps_api))
@@ -594,6 +601,28 @@ async fn profile_browser_type_api(
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "profile_not_running" })));
     };
     match tokio::task::spawn_blocking(move || profiles::cdp_type(port, &req.text))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    {
+        Ok(r) => (StatusCode::OK, Json(json!({ "ok": true, "result": r }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct ScrollReq {
+    delta_y: f64,
+}
+
+async fn profile_browser_scroll_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ScrollReq>,
+) -> impl IntoResponse {
+    let Some(port) = state.running_profile_cdp.lock().unwrap().get(&id).copied() else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "profile_not_running" })));
+    };
+    match tokio::task::spawn_blocking(move || profiles::cdp_human_scroll(port, req.delta_y))
         .await
         .unwrap_or_else(|e| Err(e.to_string()))
     {
@@ -1304,6 +1333,133 @@ async fn adb_clear_data_api(
     .unwrap_or_else(|e| Err(e.to_string()));
     match res {
         Ok(out) => (StatusCode::OK, Json(json!({ "ok": true, "output": out }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+async fn touch_caps_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let res = tokio::task::spawn_blocking(move || {
+        find_phone_serial_lockfree(&state, &id).and_then(|s| human_touch::detect_touch_device(&s))
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(caps) => (StatusCode::OK, Json(json!(caps))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+async fn human_tap_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<TapReq>,
+) -> impl IntoResponse {
+    let res = tokio::task::spawn_blocking(move || {
+        let s = find_phone_serial_lockfree(&state, &id)?;
+        human_touch::human_tap(&s, &state.data_root, req.x, req.y)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mode) => (StatusCode::OK, Json(json!({ "ok": true, "mode": mode }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+async fn human_swipe_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SwipeReq>,
+) -> impl IntoResponse {
+    let dur = req.duration_ms.unwrap_or(340);
+    let res = tokio::task::spawn_blocking(move || {
+        let s = find_phone_serial_lockfree(&state, &id)?;
+        human_touch::human_swipe(&s, &state.data_root, req.x1, req.y1, req.x2, req.y2, dur)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mode) => (StatusCode::OK, Json(json!({ "ok": true, "mode": mode }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct LongPressReq {
+    x: i32,
+    y: i32,
+    hold_ms: Option<u32>,
+}
+
+async fn human_long_press_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<LongPressReq>,
+) -> impl IntoResponse {
+    let hold = req.hold_ms.unwrap_or(750);
+    let res = tokio::task::spawn_blocking(move || {
+        let s = find_phone_serial_lockfree(&state, &id)?;
+        human_touch::human_long_press(&s, &state.data_root, req.x, req.y, hold)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mode) => (StatusCode::OK, Json(json!({ "ok": true, "mode": mode }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct PinchReq {
+    cx: i32,
+    cy: i32,
+    start_dist: i32,
+    end_dist: i32,
+    duration_ms: Option<u32>,
+}
+
+async fn human_pinch_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<PinchReq>,
+) -> impl IntoResponse {
+    let dur = req.duration_ms.unwrap_or(420);
+    let res = tokio::task::spawn_blocking(move || {
+        let s = find_phone_serial_lockfree(&state, &id)?;
+        human_touch::human_pinch(
+            &s,
+            &state.data_root,
+            req.cx,
+            req.cy,
+            req.start_dist,
+            req.end_dist,
+            dur,
+        )
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(mode) => (StatusCode::OK, Json(json!({ "ok": true, "mode": mode }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+async fn human_text_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<TextReq>,
+) -> impl IntoResponse {
+    let res = tokio::task::spawn_blocking(move || {
+        let s = find_phone_serial_lockfree(&state, &id)?;
+        human_touch::human_text(&s, &req.text)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(chars) => (StatusCode::OK, Json(json!({ "ok": true, "chars_typed": chars }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
     }
 }

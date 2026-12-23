@@ -2,6 +2,7 @@ pub mod adb;
 pub mod api;
 pub mod credentials;
 pub mod db;
+pub mod human_touch;
 pub mod mcp;
 pub mod phone_apps;
 pub mod phone_runtime;
@@ -343,5 +344,23 @@ mod tests {
         assert!(args.iter().any(|a| a.contains("androidboot.hardware=redroid")));
         assert!(args.iter().any(|a| a.contains("vendor=SAMSUNG,product=KLUG8UHDB-B0E1")));
         assert!(args.iter().any(|a| a.contains("androidhub.boot_offset_sec=1555200")));
+    }
+
+    #[test]
+    fn test_human_touch_bezier_and_curve() {
+        let pts = human_touch::generate_human_swipe_points(540, 1900, 540, 600, 360);
+        assert!(pts.len() >= 12);
+        // Verify cubic Bezier arc deviates naturally from dead-straight x=540
+        let max_x_dev = pts
+            .iter()
+            .map(|p| (p.x - 540.0).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(max_x_dev >= 4.0, "Swipe must curve naturally like a human thumb");
+        // Peak pressure in the middle should exceed touchdown edge pressure
+        let mid_p = pts[pts.len() / 2].pressure;
+        let start_p = pts[0].pressure;
+        assert!(mid_p >= start_p);
+        assert!(human_touch::smoothstep(0.0) == 0.0);
+        assert!(human_touch::smoothstep(1.0) == 1.0);
     }
 }

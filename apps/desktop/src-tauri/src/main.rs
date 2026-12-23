@@ -1,8 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use androidhub_core::{
-    adb, api, credentials, db, mcp, phone_apps, phone_runtime, phones, profiles, proxies,
-    qemu_runner, window_sync, AppState,
+    adb, api, credentials, db, human_touch, mcp, phone_apps, phone_runtime, phones, profiles,
+    proxies, qemu_runner, window_sync, AppState,
 };
 use serde_json::{json, Value};
 use tauri::State;
@@ -737,6 +737,94 @@ async fn adb_tap(state: State<'_, AppState>, id: String, x: i32, y: i32) -> Resu
 }
 
 #[tauri::command]
+async fn adb_human_tap(state: State<'_, AppState>, id: String, x: i32, y: i32) -> Result<String, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let serial = resolve_phone_serial_lockfree(&st, &id)?;
+        human_touch::human_tap(&serial, &st.data_root, x, y)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn adb_human_swipe(
+    state: State<'_, AppState>,
+    id: String,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    duration_ms: Option<u32>,
+) -> Result<String, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let serial = resolve_phone_serial_lockfree(&st, &id)?;
+        human_touch::human_swipe(&serial, &st.data_root, x1, y1, x2, y2, duration_ms.unwrap_or(340))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn adb_human_long_press(
+    state: State<'_, AppState>,
+    id: String,
+    x: i32,
+    y: i32,
+    hold_ms: Option<u32>,
+) -> Result<String, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let serial = resolve_phone_serial_lockfree(&st, &id)?;
+        human_touch::human_long_press(&serial, &st.data_root, x, y, hold_ms.unwrap_or(750))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn adb_human_pinch(
+    state: State<'_, AppState>,
+    id: String,
+    cx: i32,
+    cy: i32,
+    start_dist: i32,
+    end_dist: i32,
+    duration_ms: Option<u32>,
+) -> Result<String, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let serial = resolve_phone_serial_lockfree(&st, &id)?;
+        human_touch::human_pinch(&serial, &st.data_root, cx, cy, start_dist, end_dist, duration_ms.unwrap_or(420))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn adb_human_text(state: State<'_, AppState>, id: String, text: String) -> Result<usize, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let serial = resolve_phone_serial_lockfree(&st, &id)?;
+        human_touch::human_text(&serial, &text)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn adb_touch_caps(state: State<'_, AppState>, id: String) -> Result<human_touch::TouchDeviceCaps, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let serial = resolve_phone_serial_lockfree(&st, &id)?;
+        human_touch::detect_touch_device(&serial)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn adb_key(state: State<'_, AppState>, id: String, key: String) -> Result<(), String> {
     let st = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -867,11 +955,17 @@ async fn sync_action(
             phones::list_phones(&conn)?
         };
         let mut ok = 0usize;
-        for p in all_phones.into_iter().filter(|x| phone_ids.contains(&x.id)) {
+        for (idx, p) in all_phones.into_iter().filter(|x| phone_ids.contains(&x.id)).enumerate() {
+            if idx > 0 {
+                // Organic per-device timing jitter (35..135ms) to avoid robotic simultaneous sync patterns
+                let jitter_ms = 35 + ((p.id.bytes().next().unwrap_or(7) as u64 * 17) % 100);
+                std::thread::sleep(std::time::Duration::from_millis(jitter_ms));
+            }
             if let Ok(serial) = adb::resolve_online_serial(&p.runtime, &p.adb_serial) {
                 let res = match action.as_str() {
                     "key" => adb::adb_key(&serial, &value),
                     "text" => adb::adb_text(&serial, &value),
+                    "human-text" => human_touch::human_text(&serial, &value).map(|_| ()),
                     "open-url" => adb::adb_open_url(&serial, &value),
                     "tap" => {
                         let parts: Vec<i32> = value
@@ -882,6 +976,30 @@ async fn sync_action(
                             adb::adb_tap(&serial, parts[0], parts[1])
                         } else {
                             Err("Tọa độ tap không hợp lệ".into())
+                        }
+                    }
+                    "human-tap" => {
+                        let parts: Vec<i32> = value
+                            .split(',')
+                            .filter_map(|v| v.trim().parse().ok())
+                            .collect();
+                        if parts.len() == 2 {
+                            human_touch::human_tap(&serial, &st.data_root, parts[0], parts[1]).map(|_| ())
+                        } else {
+                            Err("Tọa độ human-tap không hợp lệ".into())
+                        }
+                    }
+                    "human-swipe" => {
+                        let parts: Vec<i32> = value
+                            .split(',')
+                            .filter_map(|v| v.trim().parse().ok())
+                            .collect();
+                        if parts.len() >= 4 {
+                            let dur = parts.get(4).copied().unwrap_or(340) as u32;
+                            human_touch::human_swipe(&serial, &st.data_root, parts[0], parts[1], parts[2], parts[3], dur)
+                                .map(|_| ())
+                        } else {
+                            Err("Tọa độ human-swipe cần x1,y1,x2,y2".into())
                         }
                     }
                     _ => Err("Lệnh không hỗ trợ".into()),
@@ -1147,6 +1265,12 @@ fn main() {
             adb_screenshot,
             adb_info,
             adb_tap,
+            adb_human_tap,
+            adb_human_swipe,
+            adb_human_long_press,
+            adb_human_pinch,
+            adb_human_text,
+            adb_touch_caps,
             adb_key,
             adb_text,
             adb_open_url,

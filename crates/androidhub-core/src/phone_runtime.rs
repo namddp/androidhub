@@ -692,6 +692,8 @@ fn reapply_post_zygote_sim_props(data_root: &Path, serial: &str, phone: &phones:
          $RP gsm.operator.numeric '{mcc}{mnc}'\n\
          $RP gsm.sim.operator.iso-country '{iso}'\n\
          $RP gsm.operator.iso-country '{iso}'\n\
+         $RP ro.kernel.qemu '0'\n\
+         $RP ro.boot.qemu '0'\n\
          $RP --delete ro.boot.qemu.avd_name 2>/dev/null || true\n"
     );
     let local_sim = data_root.join("phones").join(&phone.id).join("apply_sim.sh");

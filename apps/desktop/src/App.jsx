@@ -118,6 +118,7 @@ export default function App() {
   const [identityInfo, setIdentityInfo] = useState(null);
   const [inputText, setInputText] = useState('');
   const [inputUrl, setInputUrl] = useState('https://google.com');
+  const [humanMode, setHumanMode] = useState(true);
 
   const t = I18N[lang];
   const notify = (type, text) => setToast({ type, text });
@@ -456,8 +457,42 @@ export default function App() {
   const handleTapPixel = async (x, y) => {
     if (!activePhone) return;
     try {
-      await invoke('adb_tap', { id: activePhone.id, x, y });
+      if (humanMode) {
+        await invoke('adb_human_tap', { id: activePhone.id, x, y });
+      } else {
+        await invoke('adb_tap', { id: activePhone.id, x, y });
+      }
       setTimeout(() => refreshControlData(activePhone.id), 450);
+    } catch (err) {
+      notify('error', String(err));
+    }
+  };
+
+  const handleSwipePixels = async (x1, y1, x2, y2, durationMs) => {
+    if (!activePhone) return;
+    try {
+      await invoke('adb_human_swipe', { id: activePhone.id, x1, y1, x2, y2, durationMs });
+      setTimeout(() => refreshControlData(activePhone.id), 550);
+    } catch (err) {
+      notify('error', String(err));
+    }
+  };
+
+  const handleLongPressPixel = async (x, y, holdMs) => {
+    if (!activePhone) return;
+    try {
+      await invoke('adb_human_long_press', { id: activePhone.id, x, y, holdMs });
+      setTimeout(() => refreshControlData(activePhone.id), 500);
+    } catch (err) {
+      notify('error', String(err));
+    }
+  };
+
+  const handlePinchPixels = async (cx, cy, startDist, endDist, durationMs) => {
+    if (!activePhone) return;
+    try {
+      await invoke('adb_human_pinch', { id: activePhone.id, cx, cy, startDist, endDist, durationMs });
+      setTimeout(() => refreshControlData(activePhone.id), 550);
     } catch (err) {
       notify('error', String(err));
     }
@@ -477,7 +512,11 @@ export default function App() {
     e.preventDefault();
     if (!activePhone || !inputText.trim()) return;
     try {
-      await invoke('adb_text', { id: activePhone.id, text: inputText });
+      if (humanMode) {
+        await invoke('adb_human_text', { id: activePhone.id, text: inputText });
+      } else {
+        await invoke('adb_text', { id: activePhone.id, text: inputText });
+      }
       setInputText('');
       setTimeout(() => refreshControlData(activePhone.id), 450);
     } catch (err) {
@@ -1337,8 +1376,13 @@ export default function App() {
             <h2 className="text-xl font-semibold">{t.docs}</h2>
             <div className="p-5 rounded-xl border border-slate-800 bg-slate-900/60 space-y-2.5 text-xs">
               {[
-                ['POST', '/mcp', 'MCP Streamable HTTP JSON-RPC 2.0 (24 công cụ, resources/prompts, Mcp-Session-Id)'],
+                ['POST', '/mcp', 'MCP Streamable HTTP JSON-RPC 2.0 (28 công cụ gồm human_tap/swipe/pinch, resources/prompts)'],
                 ['GET', '/mcp', 'MCP SSE stream endpoint (200 text/event-stream)'],
+                ['POST', '/v1/phones/{id}/touch/human-tap', 'Chạm người thật tầng nhân evdev MT (áp lực + diện tích ngón tay + rung ±3px)'],
+                ['POST', '/v1/phones/{id}/touch/human-swipe', 'Vuốt cong Bezier + gia tốc S-curve tầng nhân evdev MT'],
+                ['POST', '/v1/phones/{id}/touch/long-press', 'Nhấn giữ tự nhiên có độ rung ngón tay'],
+                ['POST', '/v1/phones/{id}/touch/pinch', 'Zoom 2 ngón thật (ABS_MT_SLOT 0 & 1 đồng thời)'],
+                ['GET', '/v1/phones/{id}/touch/caps', 'Kiểm tra thiết bị cảm ứng /dev/input/eventN'],
                 ['GET', '/v1/status', 'Trạng thái tổng quan (port, MCP, AI, LUKS, QEMU bootable)'],
                 ['GET', '/v1/logs', 'Đọc nhật ký kiểm toán SQLite (?limit=100)'],
                 ['POST', '/v1/ai/config', 'Cấu hình AI Provider thật (Ollama/LM Studio/OpenAI-compatible)'],
@@ -1410,9 +1454,14 @@ export default function App() {
         inputUrl={inputUrl}
         setInputUrl={setInputUrl}
         busyId={busyId}
+        humanMode={humanMode}
+        setHumanMode={setHumanMode}
         onClose={() => setActivePhone(null)}
         onRefresh={refreshControlData}
         onTapPixel={handleTapPixel}
+        onSwipePixels={handleSwipePixels}
+        onLongPressPixel={handleLongPressPixel}
+        onPinchPixels={handlePinchPixels}
         onSendKey={handleSendKey}
         onSendText={handleSendText}
         onOpenUrl={handleOpenUrl}

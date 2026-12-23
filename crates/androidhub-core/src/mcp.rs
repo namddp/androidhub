@@ -1,4 +1,4 @@
-use crate::{adb, db, phone_runtime, phones, profiles, proxies, qemu_runner, AppState};
+use crate::{adb, db, human_touch, phone_runtime, phones, profiles, proxies, qemu_runner, AppState};
 use serde_json::{json, Value};
 
 pub fn build_mcp_config(port: u16, token: &str) -> Value {
@@ -75,6 +75,65 @@ pub fn mcp_tool_definitions() -> Value {
                     "duration_ms": { "type": "integer" }
                 },
                 "required": ["id", "x1", "y1", "x2", "y2"]
+            }
+        },
+        {
+            "name": "human_tap",
+            "description": "Natural human finger tap via kernel evdev Multi-Touch Protocol B (pressure + contact ellipse + micro-jitter)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" }
+                },
+                "required": ["id", "x", "y"]
+            }
+        },
+        {
+            "name": "human_swipe",
+            "description": "Natural curved Bezier thumb swipe with S-curve velocity & finger pressure via kernel evdev MT",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "x1": { "type": "integer" },
+                    "y1": { "type": "integer" },
+                    "x2": { "type": "integer" },
+                    "y2": { "type": "integer" },
+                    "duration_ms": { "type": "integer" }
+                },
+                "required": ["id", "x1", "y1", "x2", "y2"]
+            }
+        },
+        {
+            "name": "human_long_press",
+            "description": "Natural human long-press with subtle finger tremor via kernel evdev MT",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "hold_ms": { "type": "integer" }
+                },
+                "required": ["id", "x", "y"]
+            }
+        },
+        {
+            "name": "human_pinch",
+            "description": "True 2-finger pinch-to-zoom using simultaneous evdev ABS_MT_SLOT 0 and 1",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "cx": { "type": "integer" },
+                    "cy": { "type": "integer" },
+                    "start_dist": { "type": "integer" },
+                    "end_dist": { "type": "integer" },
+                    "duration_ms": { "type": "integer" }
+                },
+                "required": ["id", "cx", "cy", "start_dist", "end_dist"]
             }
         },
         {
@@ -398,6 +457,45 @@ fn call_tool(state: &AppState, name: &str, args: &Value) -> Result<Value, String
             let serial = resolve_phone_serial_lockfree(state, &id)?;
             adb::adb_swipe(&serial, x1, y1, x2, y2, dur)?;
             Ok(json!({ "ok": true }))
+        }
+        "human_tap" => {
+            let id = id_arg("id")?;
+            let x = args.get("x").and_then(|v| v.as_i64()).ok_or("Thiếu x")? as i32;
+            let y = args.get("y").and_then(|v| v.as_i64()).ok_or("Thiếu y")? as i32;
+            let serial = resolve_phone_serial_lockfree(state, &id)?;
+            let mode = human_touch::human_tap(&serial, &state.data_root, x, y)?;
+            Ok(json!({ "ok": true, "mode": mode }))
+        }
+        "human_swipe" => {
+            let id = id_arg("id")?;
+            let x1 = args.get("x1").and_then(|v| v.as_i64()).ok_or("Thiếu x1")? as i32;
+            let y1 = args.get("y1").and_then(|v| v.as_i64()).ok_or("Thiếu y1")? as i32;
+            let x2 = args.get("x2").and_then(|v| v.as_i64()).ok_or("Thiếu x2")? as i32;
+            let y2 = args.get("y2").and_then(|v| v.as_i64()).ok_or("Thiếu y2")? as i32;
+            let dur = args.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(340) as u32;
+            let serial = resolve_phone_serial_lockfree(state, &id)?;
+            let mode = human_touch::human_swipe(&serial, &state.data_root, x1, y1, x2, y2, dur)?;
+            Ok(json!({ "ok": true, "mode": mode }))
+        }
+        "human_long_press" => {
+            let id = id_arg("id")?;
+            let x = args.get("x").and_then(|v| v.as_i64()).ok_or("Thiếu x")? as i32;
+            let y = args.get("y").and_then(|v| v.as_i64()).ok_or("Thiếu y")? as i32;
+            let hold = args.get("hold_ms").and_then(|v| v.as_u64()).unwrap_or(750) as u32;
+            let serial = resolve_phone_serial_lockfree(state, &id)?;
+            let mode = human_touch::human_long_press(&serial, &state.data_root, x, y, hold)?;
+            Ok(json!({ "ok": true, "mode": mode }))
+        }
+        "human_pinch" => {
+            let id = id_arg("id")?;
+            let cx = args.get("cx").and_then(|v| v.as_i64()).ok_or("Thiếu cx")? as i32;
+            let cy = args.get("cy").and_then(|v| v.as_i64()).ok_or("Thiếu cy")? as i32;
+            let start_dist = args.get("start_dist").and_then(|v| v.as_i64()).ok_or("Thiếu start_dist")? as i32;
+            let end_dist = args.get("end_dist").and_then(|v| v.as_i64()).ok_or("Thiếu end_dist")? as i32;
+            let dur = args.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(420) as u32;
+            let serial = resolve_phone_serial_lockfree(state, &id)?;
+            let mode = human_touch::human_pinch(&serial, &state.data_root, cx, cy, start_dist, end_dist, dur)?;
+            Ok(json!({ "ok": true, "mode": mode }))
         }
         "adb_key" => {
             let id = id_arg("id")?;

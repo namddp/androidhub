@@ -430,6 +430,30 @@ pub fn cdp_type(cdp_port: u16, text: &str) -> Result<Value, String> {
     cdp_ws_command(cdp_port, &path, "Input.insertText", json!({ "text": text }))
 }
 
+pub fn cdp_human_scroll(cdp_port: u16, delta_y: f64) -> Result<Value, String> {
+    let path = active_page_ws_path(cdp_port)?;
+    let total = delta_y.clamp(-10000.0, 10000.0);
+    let steps = 8;
+    let chunk = total / (steps as f64);
+    let mut rng = rand::rng();
+    for _ in 0..steps {
+        let _ = cdp_ws_command(
+            cdp_port,
+            &path,
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mouseWheel",
+                "x": 640.0 + rng.random_range(-20.0..20.0),
+                "y": 420.0 + rng.random_range(-20.0..20.0),
+                "deltaX": 0.0,
+                "deltaY": chunk
+            }),
+        )?;
+        std::thread::sleep(Duration::from_millis(rng.random_range(25..=65)));
+    }
+    Ok(json!({ "scrolled_y": total, "steps": steps }))
+}
+
 pub fn cdp_get_cookies(cdp_port: u16) -> Result<Vec<Value>, String> {
     let path = browser_ws_path(cdp_port)?;
     let res = cdp_ws_command(cdp_port, &path, "Storage.getCookies", json!({}))?;
