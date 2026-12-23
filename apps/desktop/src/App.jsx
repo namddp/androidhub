@@ -84,6 +84,7 @@ export default function App() {
   const [luksInfo, setLuksInfo] = useState(null);
   const [logs, setLogs] = useState([]);
   const [cdpMap, setCdpMap] = useState({});
+  const [aiCfg, setAiCfg] = useState({ base_url: '', model: '', api_key: '', configured: false, has_api_key: false });
   const [apiInfo, setApiInfo] = useState({ port: 51790, token: '', dataRoot: '', mcpConfig: {} });
   const [toast, setToast] = useState(null);
   const [copiedKey, setCopiedKey] = useState('');
@@ -129,7 +130,7 @@ export default function App() {
 
   const loadAll = async () => {
     try {
-      const [ph, ps, pr, px, ap, apkList, devs, wins, vm, luks, logRows] = await Promise.all([
+      const [ph, ps, pr, px, ap, apkList, devs, wins, vm, luks, logRows, ai] = await Promise.all([
         invoke('phones_list'),
         invoke('phone_presets'),
         invoke('profiles_list'),
@@ -141,6 +142,7 @@ export default function App() {
         invoke('vm_environment_status').catch(() => null),
         invoke('vm_luks_status').catch(() => null),
         invoke('logs_list', { limit: 150 }).catch(() => []),
+        invoke('ai_config_get').catch(() => null),
       ]);
       setPhones(ph);
       setPresets(ps);
@@ -153,6 +155,7 @@ export default function App() {
       setVmStatus(vm);
       setLuksInfo(luks);
       setLogs(logRows || []);
+      if (ai) setAiCfg((prev) => ({ ...prev, ...ai, api_key: '' }));
     } catch (err) {
       notify('error', String(err));
     }
@@ -383,8 +386,36 @@ export default function App() {
     }
     try {
       const dst = others[0];
-      const n = await invoke('profile_copy_cookies', { srcId, dstId: dst.id });
-      notify('success', `Đã chép ${n} file Cookie sang hồ sơ "${dst.name}".`);
+      const res = await invoke('profile_copy_cookies', { srcId, dstId: dst.id });
+      notify('success', `Đã chép ${res.count} cookie (${res.mode}) sang hồ sơ "${dst.name}".`);
+      await loadAll();
+    } catch (err) {
+      notify('error', String(err));
+    }
+  };
+
+  const handleVerifyLuksPipe = async () => {
+    setBusyId('luks-verify');
+    try {
+      await invoke('vm_luks_verify_pipe');
+      notify('success', 'QEMU đã mở khóa LUKS AES-256-XTS qua Windows Named Pipe thành công!');
+      await loadAll();
+    } catch (err) {
+      notify('error', `Lỗi kiểm tra LUKS Named Pipe: ${err}`);
+    } finally {
+      setBusyId('');
+    }
+  };
+
+  const handleSaveAiConfig = async (e) => {
+    e.preventDefault();
+    try {
+      await invoke('ai_config_set', {
+        baseUrl: aiCfg.base_url,
+        model: aiCfg.model,
+        apiKey: aiCfg.api_key || null,
+      });
+      notify('success', 'Đã lưu cấu hình AI Provider thật.');
       await loadAll();
     } catch (err) {
       notify('error', String(err));
@@ -1063,9 +1094,10 @@ export default function App() {
                   ['scrcpy Display Engine', vmStatus.scrcpy_ready],
                   ['Magisk resetprop (Spoof + ARM)', vmStatus.resetprop_ready],
                   ['LUKS AES-256-XTS Encrypted Overlay', vmStatus.luks_overlay_ready],
-                  ['Open-Source Kernel + Mask Kit', vmStatus.kernel_kit_ready],
+                  ['QEMU-Redroid Bootable (Kernel+Initrd+RootFS / ISO)', vmStatus.qemu_redroid_bootable],
+                  ['Bộ source build Kernel/Mask (runtime/kernel — Linux/WSL2)', vmStatus.kernel_kit_source_present],
                   ['Android ISO (BlissOS / Android-x86)', vmStatus.iso_ready],
-                  ['Redroid Kernel + RootFS', vmStatus.kernel_ready && vmStatus.rootfs_ready],
+                  ['Redroid Kernel + Initrd + RootFS', vmStatus.kernel_ready && vmStatus.initrd_ready && vmStatus.rootfs_ready],
                 ].map(([label, ok]) => (
                   <div key={label} className="flex items-center justify-between p-3 rounded-lg bg-slate-950 border border-slate-800">
                     <span>{label}</span>
@@ -1083,17 +1115,28 @@ export default function App() {
                     <Lock className="w-4 h-4 text-emerald-400" />
                     Ổ đĩa mã hóa LUKS Overlay (AES-256-XTS + Windows Named Pipe)
                   </div>
-                  <button
-                    onClick={handleCreateLuksOverlay}
-                    disabled={busyId === 'luks-create' || !vmStatus.qemu_ready}
-                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold"
-                  >
-                    {busyId === 'luks-create'
-                      ? 'Đang mã hóa...'
-                      : luksInfo?.exists
-                      ? 'Tạo lại LUKS Overlay (64 MB)'
-                      : 'Khởi tạo LUKS Overlay (64 MB)'}
-                  </button>
+                  <div className="flex items-center gap-2">
+                    {luksInfo?.exists && (
+                      <button
+                        onClick={handleVerifyLuksPipe}
+                        disabled={busyId === 'luks-verify'}
+                        className="px-3 py-1.5 rounded-lg bg-cyan-600/25 hover:bg-cyan-600/40 text-cyan-200 font-medium"
+                      >
+                        {busyId === 'luks-verify' ? 'Đang thử...' : 'Test mở khóa Named Pipe'}
+                      </button>
+                    )}
+                    <button
+                      onClick={handleCreateLuksOverlay}
+                      disabled={busyId === 'luks-create' || !vmStatus.qemu_ready}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold"
+                    >
+                      {busyId === 'luks-create'
+                        ? 'Đang mã hóa...'
+                        : luksInfo?.exists
+                        ? 'Tạo lại LUKS Overlay (64 MB)'
+                        : 'Khởi tạo LUKS Overlay (64 MB)'}
+                    </button>
+                  </div>
                 </div>
                 {luksInfo?.exists ? (
                   <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px] text-slate-400">
@@ -1110,7 +1153,7 @@ export default function App() {
               </div>
 
               <div className="text-slate-400 pt-2 border-t border-slate-800">
-                💡 Động cơ <b>QEMU-AVD WHPX</b> (chạy lõi QEMU + ARM64 <code>libndk_translation</code> + <code>scrcpy</code> + <code>resetprop</code> + Android 15 + SIM XML patch + fake <code>/proc/cpuinfo</code> &amp; <code>/proc/uptime</code> 10–30 ngày) luôn sẵn sàng chạy ngay 100%. Bộ mã nguồn build <b>Custom Linux Kernel + Cloak Patch</b> nằm tại <code>runtime/kernel/</code>.
+                💡 Động cơ <b>QEMU-AVD WHPX</b> (chạy Android 15 + <code>-icc-profile</code> SIM gốc + <code>libndk_translation</code> + <code>scrcpy</code> + <code>resetprop</code>) đang hoạt động thực tế. Để boot <b>QEMU-Redroid thuần</b>, cần chạy <code>runtime/kernel/build_vm_pack.sh</code> trên máy Linux/WSL2 (để sinh đủ <code>bzImage</code>, <code>initrd.img</code>, <code>rootfs.img</code>, <code>data-template.img</code>) hoặc nạp file ISO Android-x86/BlissOS.
               </div>
             </div>
           </div>
@@ -1245,6 +1288,47 @@ export default function App() {
                 </div>
               )}
             </div>
+
+            <form
+              onSubmit={handleSaveAiConfig}
+              className="p-5 rounded-xl border border-slate-800 bg-slate-900/60 space-y-3 text-xs"
+            >
+              <div className="flex items-center justify-between">
+                <div className="font-semibold text-white">Cấu hình AI Provider thật (cho POST /v1/messages)</div>
+                <span className={aiCfg.configured ? 'text-emerald-400' : 'text-amber-400'}>
+                  {aiCfg.configured ? '✅ Đã cấu hình' : '⏳ Chưa cấu hình (trả 503)'}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                <input
+                  type="text"
+                  placeholder="http://127.0.0.1:11434/v1/chat/completions"
+                  value={aiCfg.base_url}
+                  onChange={(e) => setAiCfg({ ...aiCfg, base_url: e.target.value })}
+                  className="px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono"
+                />
+                <input
+                  type="text"
+                  placeholder="Model (VD: llama3.2)"
+                  value={aiCfg.model}
+                  onChange={(e) => setAiCfg({ ...aiCfg, model: e.target.value })}
+                  className="px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono"
+                />
+                <input
+                  type="password"
+                  placeholder={aiCfg.has_api_key ? '•••••••• (đã lưu Credential Manager)' : 'API Key (tùy chọn)'}
+                  value={aiCfg.api_key}
+                  onChange={(e) => setAiCfg({ ...aiCfg, api_key: e.target.value })}
+                  className="px-3 py-2 rounded-lg bg-slate-950 border border-slate-800"
+                />
+              </div>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
+              >
+                Lưu AI Provider
+              </button>
+            </form>
           </div>
         )}
 
@@ -1253,27 +1337,33 @@ export default function App() {
             <h2 className="text-xl font-semibold">{t.docs}</h2>
             <div className="p-5 rounded-xl border border-slate-800 bg-slate-900/60 space-y-2.5 text-xs">
               {[
-                ['POST', '/mcp', 'MCP Server JSON-RPC 2.0 (initialize, tools/list, tools/call — 19 công cụ)'],
-                ['GET', '/v1/status', 'Trạng thái tổng quan (MCP, LUKS, phones, profiles)'],
+                ['POST', '/mcp', 'MCP Streamable HTTP JSON-RPC 2.0 (24 công cụ, resources/prompts, Mcp-Session-Id)'],
+                ['GET', '/mcp', 'MCP SSE stream endpoint (200 text/event-stream)'],
+                ['GET', '/v1/status', 'Trạng thái tổng quan (port, MCP, AI, LUKS, QEMU bootable)'],
                 ['GET', '/v1/logs', 'Đọc nhật ký kiểm toán SQLite (?limit=100)'],
-                ['POST', '/v1/messages', 'Local AI Assistant router'],
+                ['POST', '/v1/ai/config', 'Cấu hình AI Provider thật (Ollama/LM Studio/OpenAI-compatible)'],
+                ['POST', '/v1/messages', 'Chuyển tiếp thật tới AI Provider (trả 503 nếu chưa cấu hình)'],
+                ['GET', '/v1/sim-carriers', 'Danh sách 12 quốc gia & nhà mạng SIM (MCC/MNC)'],
                 ['GET', '/v1/adb/devices', 'Danh sách thiết bị ADB đang kết nối'],
                 ['GET', '/v1/phones', 'Danh sách điện thoại'],
-                ['POST', '/v1/phones/{id}/start', 'Khởi chạy điện thoại'],
-                ['POST', '/v1/phones/{id}/stop', 'Dừng điện thoại'],
+                ['POST', '/v1/phones/{id}/start', 'Khởi chạy điện thoại (không lock DB, có cancel token)'],
+                ['POST', '/v1/phones/{id}/stop', 'Dừng điện thoại & hủy provisioner ngay lập tức'],
+                ['POST', '/v1/phones/{id}/proxy', 'Gán Proxy & khởi động lại sing-box nóng'],
                 ['POST', '/v1/phones/{id}/new-identity', 'Sinh danh tính IMEI/IMSI/ICCID/MAC mới'],
-                ['POST', '/v1/phones/{id}/apply-identity', 'Áp dụng nóng danh tính Android 15 + SIM vào máy đang chạy'],
-                ['POST', '/v1/phones/{id}/region/follow-network', 'Khớp vùng/múi giờ/GPS theo Proxy'],
-                ['POST', '/v1/phones/{id}/proxy-rotation/select', 'Xoay sang Proxy kế tiếp trong pool'],
-                ['POST', '/v1/phones/{id}/gps', 'Đặt GPS {"lat":35.67,"lon":139.65}'],
-                ['GET', '/v1/phones/{id}/screenshot', 'Chụp ảnh màn hình (png_base64)'],
-                ['POST', '/v1/phones/{id}/adb/tap', 'Chạm tọa độ {"x":500,"y":1000}'],
-                ['GET', '/v1/profiles/{id}/automation', 'Lấy CDP ws_endpoint cho Playwright/Puppeteer'],
-                ['POST', '/v1/profiles/{id}/copy-cookies', 'Chép Cookie giữa 2 hồ sơ {"target_id":"..."}'],
-                ['POST', '/v1/proxies/check', 'Kiểm tra Proxy HTTP/SOCKS5 (hỗ trợ user/pass auth)'],
-                ['POST', '/v1/sync/arrange', 'Xếp lưới các cửa sổ điện thoại {"columns":3}'],
-                ['GET', '/v1/vm/status', 'Trạng thái môi trường QEMU/Redroid'],
+                ['POST', '/v1/phones/{id}/apply-identity', 'Áp dụng nóng Android 15 + SIM (kiểm tra thật adb root)'],
+                ['POST', '/v1/phones/{id}/region/follow-network', 'Khớp vùng/múi giờ/GPS theo Proxy (12 quốc gia)'],
+                ['POST', '/v1/phones/{id}/proxy-rotation/select', 'Xoay sang Proxy kế tiếp & tự khởi động lại sing-box'],
+                ['POST', '/v1/phones/{id}/adb/open-app', 'Mở ứng dụng theo package {"package":"..."}'],
+                ['POST', '/v1/phones/{id}/adb/force-stop', 'Buộc dừng ứng dụng {"package":"..."}'],
+                ['POST', '/v1/phones/{id}/adb/clear-data', 'Xóa dữ liệu ứng dụng {"package":"..."}'],
+                ['GET', '/v1/profiles/{id}/automation', 'Lấy CDP ws_endpoint & page_ws_endpoint cho Playwright'],
+                ['POST', '/v1/profiles/{id}/browser/navigate', 'Điều hướng URL qua CDP WebSocket thật'],
+                ['POST', '/v1/profiles/{id}/browser/evaluate', 'Chạy JavaScript qua CDP WebSocket thật'],
+                ['GET', '/v1/profiles/{id}/cookies', 'Đọc Cookie sống qua CDP Storage.getCookies'],
+                ['POST', '/v1/profiles/{id}/copy-cookies', 'Chép Cookie sống qua CDP hoặc file offline'],
+                ['POST', '/v1/proxies/check', 'Kiểm tra Proxy HTTP/SOCKS5 (RFC 1928/1929 user/pass auth)'],
                 ['POST', '/v1/vm/luks/create', 'Khởi tạo ổ đĩa mã hóa LUKS AES-256-XTS'],
+                ['POST', '/v1/vm/luks/verify-pipe', 'Kiểm chứng QEMU giải mã LUKS qua Windows Named Pipe'],
               ].map(([m, p, d]) => (
                 <div key={p} className="flex items-center gap-3 py-1.5 border-b border-slate-800/70 last:border-0">
                   <span className={`w-12 text-center py-0.5 rounded font-mono font-bold ${m === 'GET' ? 'bg-cyan-500/15 text-cyan-400' : 'bg-emerald-500/15 text-emerald-400'}`}>

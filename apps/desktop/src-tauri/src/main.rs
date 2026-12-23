@@ -1,8 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use androidhub_core::{
-    adb, api, db, mcp, phone_apps, phone_runtime, phones, profiles, proxies, qemu_runner,
-    window_sync, AppState,
+    adb, api, credentials, db, mcp, phone_apps, phone_runtime, phones, profiles, proxies,
+    qemu_runner, window_sync, AppState,
 };
 use serde_json::{json, Value};
 use tauri::State;
@@ -32,27 +32,37 @@ fn profile_create(
 }
 
 #[tauri::command]
-fn profile_start(state: State<AppState>, id: String) -> Result<u16, String> {
-    let conn = state.db.lock().unwrap();
-    let mut running = state.running_profiles.lock().unwrap();
-    let mut cdp = state.running_profile_cdp.lock().unwrap();
-    let prof = profiles::list_profiles(&conn)?
-        .into_iter()
-        .find(|p| p.id == id)
-        .ok_or_else(|| "Không tìm thấy hồ sơ".to_string())?;
-    let port = profiles::start_profile_process(&prof, &state.data_root, &conn, &mut running, &mut cdp)?;
-    db::log_event(&conn, "INFO", "profile", &format!("Started profile '{}' on CDP :{port}", prof.name));
-    Ok(port)
+async fn profile_start(state: State<'_, AppState>, id: String) -> Result<u16, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = st.db.lock().unwrap();
+        let mut running = st.running_profiles.lock().unwrap();
+        let mut cdp = st.running_profile_cdp.lock().unwrap();
+        let prof = profiles::list_profiles(&conn)?
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| "Không tìm thấy hồ sơ".to_string())?;
+        let port = profiles::start_profile_process(&prof, &st.data_root, &conn, &mut running, &mut cdp)?;
+        db::log_event(&conn, "INFO", "profile", &format!("Started profile '{}' on CDP :{port}", prof.name));
+        Ok(port)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn profile_stop(state: State<AppState>, id: String) -> Result<(), String> {
-    let conn = state.db.lock().unwrap();
-    let mut running = state.running_profiles.lock().unwrap();
-    let mut cdp = state.running_profile_cdp.lock().unwrap();
-    profiles::stop_profile_process(&id, &conn, &mut running, &mut cdp)?;
-    db::log_event(&conn, "INFO", "profile", &format!("Stopped profile {id}"));
-    Ok(())
+async fn profile_stop(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = st.db.lock().unwrap();
+        let mut running = st.running_profiles.lock().unwrap();
+        let mut cdp = st.running_profile_cdp.lock().unwrap();
+        profiles::stop_profile_process(&id, &conn, &mut running, &mut cdp)?;
+        db::log_event(&conn, "INFO", "profile", &format!("Stopped profile {id}"));
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -69,55 +79,85 @@ fn profile_toggle_hidden(state: State<AppState>, id: String, hidden: bool) -> Re
 }
 
 #[tauri::command]
-fn profile_automation(state: State<AppState>, id: String) -> Result<profiles::ProfileAutomationInfo, String> {
-    let port = state
-        .running_profile_cdp
-        .lock()
-        .unwrap()
-        .get(&id)
-        .copied()
-        .ok_or_else(|| "Hồ sơ trình duyệt chưa mở. Hãy bấm Mở trước.".to_string())?;
-    let hidden = {
-        let conn = state.db.lock().unwrap();
-        profiles::list_profiles(&conn)
-            .ok()
-            .and_then(|l| l.into_iter().find(|p| p.id == id))
-            .map(|p| p.window_hidden)
-            .unwrap_or(false)
-    };
-    profiles::get_profile_automation(&id, port, hidden)
+async fn profile_automation(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<profiles::ProfileAutomationInfo, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let port = st
+            .running_profile_cdp
+            .lock()
+            .unwrap()
+            .get(&id)
+            .copied()
+            .ok_or_else(|| "Hồ sơ trình duyệt chưa mở. Hãy bấm Mở trước.".to_string())?;
+        let hidden = {
+            let conn = st.db.lock().unwrap();
+            profiles::list_profiles(&conn)
+                .ok()
+                .and_then(|l| l.into_iter().find(|p| p.id == id))
+                .map(|p| p.window_hidden)
+                .unwrap_or(false)
+        };
+        profiles::get_profile_automation(&id, port, hidden)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn profile_copy_cookies(state: State<AppState>, src_id: String, dst_id: String) -> Result<usize, String> {
-    let n = profiles::copy_profile_cookies(&state.data_root, &src_id, &dst_id)?;
-    let conn = state.db.lock().unwrap();
-    db::log_event(
-        &conn,
-        "INFO",
-        "profile",
-        &format!("Copied {n} cookie files from {src_id} to {dst_id}"),
-    );
-    Ok(n)
+async fn profile_copy_cookies(
+    state: State<'_, AppState>,
+    src_id: String,
+    dst_id: String,
+) -> Result<Value, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let src_cdp = st.running_profile_cdp.lock().unwrap().get(&src_id).copied();
+        let dst_cdp = st.running_profile_cdp.lock().unwrap().get(&dst_id).copied();
+        let (mode, count) =
+            profiles::copy_profile_cookies_smart(&st.data_root, &src_id, &dst_id, src_cdp, dst_cdp)?;
+        let conn = st.db.lock().unwrap();
+        db::log_event(
+            &conn,
+            "INFO",
+            "profile",
+            &format!("Copied {count} cookies ({mode}) from {src_id} to {dst_id}"),
+        );
+        Ok(json!({ "mode": mode, "count": count }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn profile_delete(state: State<AppState>, id: String) -> Result<(), String> {
-    let conn = state.db.lock().unwrap();
-    let mut running = state.running_profiles.lock().unwrap();
-    let mut cdp = state.running_profile_cdp.lock().unwrap();
-    let _ = profiles::stop_profile_process(&id, &conn, &mut running, &mut cdp);
-    profiles::delete_profile(&conn, &id)?;
-    db::log_event(&conn, "INFO", "profile", &format!("Deleted profile {id}"));
-    Ok(())
+async fn profile_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = st.db.lock().unwrap();
+        let mut running = st.running_profiles.lock().unwrap();
+        let mut cdp = st.running_profile_cdp.lock().unwrap();
+        let _ = profiles::stop_profile_process(&id, &conn, &mut running, &mut cdp);
+        profiles::delete_profile(&conn, &id)?;
+        db::log_event(&conn, "INFO", "profile", &format!("Deleted profile {id}"));
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn profile_backup(state: State<AppState>, id: String) -> Result<String, String> {
-    let conn = state.db.lock().unwrap();
-    let path = profiles::backup_profile_zip(&conn, &state.data_root, &id)?;
-    db::log_event(&conn, "INFO", "profile", &format!("Backed up profile {id} -> {path}"));
-    Ok(path)
+async fn profile_backup(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = st.db.lock().unwrap();
+        let path = profiles::backup_profile_zip(&conn, &st.data_root, &id)?;
+        db::log_event(&conn, "INFO", "profile", &format!("Backed up profile {id} -> {path}"));
+        Ok(path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -151,7 +191,11 @@ fn phone_create(
 ) -> Result<phones::PhoneProfile, String> {
     let preset_val = preset.as_deref().unwrap_or("poco-f6");
     let runtime_val = runtime.as_deref().unwrap_or("avd");
-    let platform_val = platform.as_deref().unwrap_or("android-35");
+    let platform_val = if runtime_val == "avd" {
+        phones::normalize_avd_platform(platform.as_deref().unwrap_or("android-35"))
+    } else {
+        platform.as_deref().unwrap_or("android14-qemu")
+    };
     let mut created = {
         let conn = state.db.lock().unwrap();
         let p = phones::create_phone(
@@ -209,42 +253,55 @@ fn phone_update(
 }
 
 #[tauri::command]
-fn phone_start(state: State<AppState>, id: String) -> Result<(), String> {
+async fn phone_start(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let st = state.inner().clone();
     let scrcpy_ready = qemu_runner::inspect_vm_environment().scrcpy_ready;
-    let phone = {
-        let conn = state.db.lock().unwrap();
-        let mut running = state.running_phones.lock().unwrap();
-        let mut modems = state.running_modems.lock().unwrap();
-        let mut running_px = state.running_proxies.lock().unwrap();
-        let mut phone = phones::list_phones(&conn)?
-            .into_iter()
-            .find(|p| p.id == id)
-            .ok_or_else(|| "Không tìm thấy điện thoại".to_string())?;
+
+    let (p_clone, lp, outcome) = tauri::async_runtime::spawn_blocking(move || {
+        let mut phone = {
+            let conn = st.db.lock().unwrap();
+            phones::list_phones(&conn)?
+                .into_iter()
+                .find(|p| p.id == id)
+                .ok_or_else(|| "Không tìm thấy điện thoại".to_string())?
+        };
         let local_port = phone_runtime::start_singbox_for_phone(
-            &state.data_root,
-            &conn,
+            &st.data_root,
+            &st.db,
             &phone,
-            &mut running_px,
+            &st.running_proxies,
         )?;
-        phones::start_phone_process_with_proxy(
+        let outcome = phones::start_phone_process_with_proxy(
             &mut phone,
-            &state.data_root,
-            &conn,
-            &mut running,
-            &mut modems,
+            &st.data_root,
+            &st.db,
+            &st.running_phones,
+            &st.running_modems,
             local_port,
             scrcpy_ready,
         )?;
-        db::log_event(
-            &conn,
-            "INFO",
-            "phone",
-            &format!("Starting phone '{}' ({}, {})", phone.name, phone.runtime, phone.country),
-        );
-        (phone, local_port)
-    };
-    let (p_clone, lp) = phone;
-    if p_clone.runtime == "avd" || p_clone.runtime == "qemu-redroid" {
+        {
+            let conn = st.db.lock().unwrap();
+            db::log_event(
+                &conn,
+                "INFO",
+                "phone",
+                &format!("Starting phone '{}' ({}, {})", phone.name, phone.runtime, phone.country),
+            );
+        }
+        Ok::<(phones::PhoneProfile, Option<u16>, phones::StartPhoneOutcome), String>((
+            phone,
+            local_port,
+            outcome,
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if outcome == phones::StartPhoneOutcome::Booting
+        && (p_clone.runtime == "avd" || p_clone.runtime == "qemu-redroid")
+    {
+        let cancel = state.new_provisioner_cancel(&p_clone.id);
         phone_runtime::spawn_boot_provisioner(
             state.data_root.clone(),
             state.db.clone(),
@@ -252,116 +309,199 @@ fn phone_start(state: State<AppState>, id: String) -> Result<(), String> {
             p_clone,
             lp,
             scrcpy_ready,
+            cancel,
         );
-    } else if scrcpy_ready {
-        if let Ok(serial) = adb::resolve_online_serial(&p_clone.runtime, &p_clone.adb_serial) {
-            let pid = phone_runtime::launch_scrcpy_window(
-                &serial,
-                &format!("{} [{}]", p_clone.name, p_clone.preset),
-            )?;
-            state.running_viewers.lock().unwrap().insert(p_clone.id, pid);
+    } else if outcome == phones::StartPhoneOutcome::AlreadyRunning && scrcpy_ready {
+        let rv = state.running_viewers.clone();
+        let pid_c = p_clone.id.clone();
+        let rt = p_clone.runtime.clone();
+        let ser = p_clone.adb_serial.clone();
+        let title = format!("{} [{}]", p_clone.name, p_clone.preset);
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            if let Ok(serial) = adb::resolve_online_serial(&rt, &ser) {
+                let _ = phone_runtime::launch_scrcpy_for_phone(&rv, &pid_c, &serial, &title);
+            }
+        })
+        .await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn phone_open_screen(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let phone = {
+            let conn = st.db.lock().unwrap();
+            phones::list_phones(&conn)?
+                .into_iter()
+                .find(|p| p.id == id)
+                .ok_or_else(|| "Không tìm thấy điện thoại".to_string())?
+        };
+        let serial = adb::resolve_online_serial(&phone.runtime, &phone.adb_serial)?;
+        phone_runtime::launch_scrcpy_for_phone(
+            &st.running_viewers,
+            &phone.id,
+            &serial,
+            &format!("{} [{}]", phone.name, phone.preset),
+        )?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn phone_stop(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.cancel_provisioner(&id);
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(pid) = st.running_proxies.lock().unwrap().remove(&id) {
+            adb::kill_pid(pid);
         }
-    }
-    Ok(())
+        if let Some(pid) = st.running_viewers.lock().unwrap().remove(&id) {
+            adb::kill_pid(pid);
+        }
+        if let Some(pid) = st.running_modems.lock().unwrap().remove(&id) {
+            adb::kill_pid(pid);
+        }
+        let phone = {
+            let conn = st.db.lock().unwrap();
+            phones::list_phones(&conn)?
+                .into_iter()
+                .find(|p| p.id == id)
+                .ok_or_else(|| "Không tìm thấy điện thoại".to_string())?
+        };
+        {
+            let conn = st.db.lock().unwrap();
+            db::log_event(&conn, "INFO", "phone", &format!("Stopped phone '{}'", phone.name));
+        }
+        phones::stop_phone_process(&phone, &st.db, &st.running_phones)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn phone_open_screen(state: State<AppState>, id: String) -> Result<(), String> {
-    let phone = {
-        let conn = state.db.lock().unwrap();
-        phones::list_phones(&conn)?
-            .into_iter()
-            .find(|p| p.id == id)
-            .ok_or_else(|| "Không tìm thấy điện thoại".to_string())?
-    };
-    let serial = adb::resolve_online_serial(&phone.runtime, &phone.adb_serial)?;
-    let pid = phone_runtime::launch_scrcpy_window(
-        &serial,
-        &format!("{} [{}]", phone.name, phone.preset),
-    )?;
-    state.running_viewers.lock().unwrap().insert(phone.id, pid);
-    Ok(())
+async fn phone_delete(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.cancel_provisioner(&id);
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(pid) = st.running_modems.lock().unwrap().remove(&id) {
+            adb::kill_pid(pid);
+        }
+        if let Some(pid) = st.running_proxies.lock().unwrap().remove(&id) {
+            adb::kill_pid(pid);
+        }
+        if let Some(pid) = st.running_viewers.lock().unwrap().remove(&id) {
+            adb::kill_pid(pid);
+        }
+        let phone = {
+            let conn = st.db.lock().unwrap();
+            phones::list_phones(&conn)?.into_iter().find(|p| p.id == id)
+        };
+        if let Some(phone) = phone {
+            let _ = phones::stop_phone_process(&phone, &st.db, &st.running_phones);
+            phones::remove_isolated_avd(&phone.adb_serial);
+            let conn = st.db.lock().unwrap();
+            db::log_event(&conn, "INFO", "phone", &format!("Deleted phone '{}'", phone.name));
+        }
+        let conn = st.db.lock().unwrap();
+        phones::delete_phone(&conn, &id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn phone_stop(state: State<AppState>, id: String) -> Result<(), String> {
-    let conn = state.db.lock().unwrap();
-    let mut running = state.running_phones.lock().unwrap();
-    if let Some(pid) = state.running_proxies.lock().unwrap().remove(&id) {
-        adb::kill_pid(pid);
-    }
-    if let Some(pid) = state.running_viewers.lock().unwrap().remove(&id) {
-        adb::kill_pid(pid);
-    }
-    if let Some(pid) = state.running_modems.lock().unwrap().remove(&id) {
-        adb::kill_pid(pid);
-    }
-    let phone = phones::list_phones(&conn)?
-        .into_iter()
-        .find(|p| p.id == id)
-        .ok_or_else(|| "Không tìm thấy điện thoại".to_string())?;
-    db::log_event(&conn, "INFO", "phone", &format!("Stopped phone '{}'", phone.name));
-    phones::stop_phone_process(&phone, &conn, &mut running)
-}
-
-#[tauri::command]
-fn phone_delete(state: State<AppState>, id: String) -> Result<(), String> {
-    let conn = state.db.lock().unwrap();
-    let mut running = state.running_phones.lock().unwrap();
-    if let Some(pid) = state.running_modems.lock().unwrap().remove(&id) {
-        adb::kill_pid(pid);
-    }
-    if let Some(phone) = phones::list_phones(&conn)?.into_iter().find(|p| p.id == id) {
-        let _ = phones::stop_phone_process(&phone, &conn, &mut running);
-        phones::remove_isolated_avd(&phone.adb_serial);
-        db::log_event(&conn, "INFO", "phone", &format!("Deleted phone '{}'", phone.name));
-    }
-    phones::delete_phone(&conn, &id)
-}
-
-#[tauri::command]
-fn phones_batch_action(
-    state: State<AppState>,
+async fn phones_batch_action(
+    state: State<'_, AppState>,
     ids: Vec<String>,
     action: String,
 ) -> Result<usize, String> {
-    let conn = state.db.lock().unwrap();
-    let mut running = state.running_phones.lock().unwrap();
-    let mut modems = state.running_modems.lock().unwrap();
-    let all = phones::list_phones(&conn)?;
-    let mut count = 0usize;
-    for id in ids {
-        if let Some(mut p) = all.iter().find(|x| x.id == id).cloned() {
-            match action.as_str() {
-                "start" => {
-                    if phones::start_phone_process(&mut p, &state.data_root, &conn, &mut running, &mut modems).is_ok() {
-                        count += 1;
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let all = {
+            let conn = st.db.lock().unwrap();
+            phones::list_phones(&conn)?
+        };
+        let scrcpy_ready = qemu_runner::inspect_vm_environment().scrcpy_ready;
+        let mut count = 0usize;
+        for id in ids {
+            if let Some(mut p) = all.iter().find(|x| x.id == id).cloned() {
+                match action.as_str() {
+                    "start" => {
+                        let lp = phone_runtime::start_singbox_for_phone(
+                            &st.data_root,
+                            &st.db,
+                            &p,
+                            &st.running_proxies,
+                        )
+                        .ok()
+                        .flatten();
+                        if let Ok(outcome) = phones::start_phone_process_with_proxy(
+                            &mut p,
+                            &st.data_root,
+                            &st.db,
+                            &st.running_phones,
+                            &st.running_modems,
+                            lp,
+                            scrcpy_ready,
+                        ) {
+                            if outcome == phones::StartPhoneOutcome::Booting
+                                && (p.runtime == "avd" || p.runtime == "qemu-redroid")
+                            {
+                                let cancel = st.new_provisioner_cancel(&p.id);
+                                phone_runtime::spawn_boot_provisioner(
+                                    st.data_root.clone(),
+                                    st.db.clone(),
+                                    st.running_viewers.clone(),
+                                    p,
+                                    lp,
+                                    scrcpy_ready,
+                                    cancel,
+                                );
+                            }
+                            count += 1;
+                        }
                     }
+                    "stop" => {
+                        st.cancel_provisioner(&p.id);
+                        if let Some(pid) = st.running_modems.lock().unwrap().remove(&p.id) {
+                            adb::kill_pid(pid);
+                        }
+                        if let Some(pid) = st.running_proxies.lock().unwrap().remove(&p.id) {
+                            adb::kill_pid(pid);
+                        }
+                        if let Some(pid) = st.running_viewers.lock().unwrap().remove(&p.id) {
+                            adb::kill_pid(pid);
+                        }
+                        if phones::stop_phone_process(&p, &st.db, &st.running_phones).is_ok() {
+                            count += 1;
+                        }
+                    }
+                    "delete" => {
+                        st.cancel_provisioner(&p.id);
+                        if let Some(pid) = st.running_modems.lock().unwrap().remove(&p.id) {
+                            adb::kill_pid(pid);
+                        }
+                        let _ = phones::stop_phone_process(&p, &st.db, &st.running_phones);
+                        phones::remove_isolated_avd(&p.adb_serial);
+                        let conn = st.db.lock().unwrap();
+                        if phones::delete_phone(&conn, &p.id).is_ok() {
+                            count += 1;
+                        }
+                    }
+                    _ => {}
                 }
-                "stop" => {
-                    if let Some(pid) = modems.remove(&p.id) {
-                        adb::kill_pid(pid);
-                    }
-                    if phones::stop_phone_process(&p, &conn, &mut running).is_ok() {
-                        count += 1;
-                    }
-                }
-                "delete" => {
-                    if let Some(pid) = modems.remove(&p.id) {
-                        adb::kill_pid(pid);
-                    }
-                    let _ = phones::stop_phone_process(&p, &conn, &mut running);
-                    phones::remove_isolated_avd(&p.adb_serial);
-                    if phones::delete_phone(&conn, &p.id).is_ok() {
-                        count += 1;
-                    }
-                }
-                _ => {}
             }
         }
-    }
-    db::log_event(&conn, "INFO", "phone", &format!("Batch '{action}' on {count} phones"));
-    Ok(count)
+        let conn = st.db.lock().unwrap();
+        db::log_event(&conn, "INFO", "phone", &format!("Batch '{action}' on {count} phones"));
+        Ok(count)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -377,82 +517,120 @@ fn phone_new_identity(state: State<AppState>, id: String) -> Result<Value, Strin
 }
 
 #[tauri::command]
-fn phone_apply_identity(state: State<AppState>, id: String) -> Result<String, String> {
-    let phone = {
-        let conn = state.db.lock().unwrap();
-        let mut p = phones::list_phones(&conn)?
-            .into_iter()
-            .find(|x| x.id == id)
-            .ok_or_else(|| "Không tìm thấy điện thoại".to_string())?;
-        phones::ensure_phone_sim_json(&conn, &state.data_root, &mut p);
-        p
-    };
-    let serial = phone_runtime::apply_identity_live(&state.data_root, &phone)?;
-    let conn = state.db.lock().unwrap();
-    db::log_event(
-        &conn,
-        "INFO",
-        "identity",
-        &format!("Live-applied Android 15 identity to '{}' ({serial})", phone.name),
-    );
-    Ok(serial)
-}
-
-#[tauri::command]
-fn phone_rotate_proxy(state: State<AppState>, id: String, index: Option<usize>) -> Result<phones::PhoneProfile, String> {
-    let conn = state.db.lock().unwrap();
-    let updated = phones::rotate_phone_proxy(&conn, &id, index)?;
-    db::log_event(
-        &conn,
-        "INFO",
-        "proxy",
-        &format!("Rotated proxy for '{}' -> {}", updated.name, updated.proxy),
-    );
-    Ok(updated)
-}
-
-#[tauri::command]
-fn phone_set_gps(state: State<AppState>, id: String, lat: f64, lon: f64) -> Result<(), String> {
-    let serial = {
-        let conn = state.db.lock().unwrap();
-        let phone = phones::update_phone_meta(
+async fn phone_apply_identity(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let phone = {
+            let conn = st.db.lock().unwrap();
+            let mut p = phones::list_phones(&conn)?
+                .into_iter()
+                .find(|x| x.id == id)
+                .ok_or_else(|| "Không tìm thấy điện thoại".to_string())?;
+            phones::ensure_phone_sim_json(&conn, &st.data_root, &mut p);
+            p
+        };
+        let serial = phone_runtime::apply_identity_live(&st.data_root, &phone)?;
+        let conn = st.db.lock().unwrap();
+        db::log_event(
             &conn,
-            &id,
-            phones::PhoneUpdateMeta {
-                gps_lat: Some(lat),
-                gps_lon: Some(lon),
-                ..Default::default()
-            },
-        )?;
-        db::log_event(&conn, "INFO", "gps", &format!("Set GPS for '{}' -> ({lat}, {lon})", phone.name));
-        adb::resolve_online_serial(&phone.runtime, &phone.adb_serial).ok()
-    };
-    if let Some(s) = serial {
-        let _ = adb::adb_set_gps(&s, lat, lon);
-    }
-    Ok(())
+            "INFO",
+            "identity",
+            &format!("Live-applied Android 15 identity to '{}' ({serial})", phone.name),
+        );
+        Ok(serial)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn phone_follow_network(state: State<AppState>, id: String) -> Result<phones::PhoneProfile, String> {
-    let (proxy_url, phone_runtime, phone_serial) = {
-        let conn = state.db.lock().unwrap();
-        let phone = phones::list_phones(&conn)?
-            .into_iter()
-            .find(|p| p.id == id)
-            .ok_or_else(|| "Không tìm thấy điện thoại".to_string())?;
-        (phone.proxy, phone.runtime, phone.adb_serial)
-    };
+async fn phone_rotate_proxy(
+    state: State<'_, AppState>,
+    id: String,
+    index: Option<usize>,
+) -> Result<phones::PhoneProfile, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let updated = {
+            let conn = st.db.lock().unwrap();
+            phones::rotate_phone_proxy(&conn, &id, index)?
+        };
+        let _ = phone_runtime::apply_proxy_live(&st.data_root, &st.db, &st.running_proxies, &updated);
+        let conn = st.db.lock().unwrap();
+        db::log_event(
+            &conn,
+            "INFO",
+            "proxy",
+            &format!("Live-rotated proxy for '{}' -> {}", updated.name, updated.proxy),
+        );
+        Ok(updated)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
 
-    let conn = state.db.lock().unwrap();
-    let proxies_list = proxies::list_proxies(&conn)?;
-    let matched = proxies_list
-        .into_iter()
-        .find(|px| proxy_url.contains(&format!("{}:{}", px.host, px.port)));
+#[tauri::command]
+async fn phone_set_gps(
+    state: State<'_, AppState>,
+    id: String,
+    lat: f64,
+    lon: f64,
+) -> Result<(), String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (rt, ser) = {
+            let conn = st.db.lock().unwrap();
+            let phone = phones::update_phone_meta(
+                &conn,
+                &id,
+                phones::PhoneUpdateMeta {
+                    gps_lat: Some(lat),
+                    gps_lon: Some(lon),
+                    ..Default::default()
+                },
+            )?;
+            db::log_event(&conn, "INFO", "gps", &format!("Set GPS for '{}' -> ({lat}, {lon})", phone.name));
+            (phone.runtime, phone.adb_serial)
+        };
+        if let Ok(s) = adb::resolve_online_serial(&rt, &ser) {
+            let _ = adb::adb_set_gps(&s, lat, lon);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
 
-    let updated = if let Some(px) = matched {
+#[tauri::command]
+async fn phone_follow_network(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<phones::PhoneProfile, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (phone, px, pw) = {
+            let conn = st.db.lock().unwrap();
+            let phone = phones::list_phones(&conn)?
+                .into_iter()
+                .find(|p| p.id == id)
+                .ok_or_else(|| "Không tìm thấy điện thoại".to_string())?;
+            let px = proxies::list_proxies(&conn)?
+                .into_iter()
+                .find(|px| phone.proxy.contains(&format!("{}:{}", px.host, px.port)))
+                .ok_or_else(|| "Hãy gắn Proxy (HTTP/SOCKS5) và Kiểm tra Proxy trước để khớp vùng tự động.".to_string())?;
+            let pw = credentials::read_proxy_secret(&px.id)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    conn.query_row("SELECT value FROM proxy_secrets WHERE account = ?1", [&px.id], |r| r.get(0))
+                        .ok()
+                })
+                .unwrap_or_default();
+            (phone, px, pw)
+        };
+
         let check = if px.country.is_empty() {
-            proxies::check_proxy_tcp(&conn, &px.id).ok()
+            proxies::check_proxy_adhoc(&px.id, &px.protocol, &px.host, px.port, &px.username, &pw).ok()
         } else {
             None
         };
@@ -472,90 +650,138 @@ fn phone_follow_network(state: State<AppState>, id: String) -> Result<phones::Ph
         let lat = check.as_ref().map(|c| c.lat).filter(|v| *v != 0.0).unwrap_or(def_lat);
         let lon = check.as_ref().map(|c| c.lon).filter(|v| *v != 0.0).unwrap_or(def_lon);
 
-        phones::update_phone_meta(
-            &conn,
-            &id,
-            phones::PhoneUpdateMeta {
-                country: Some(country),
-                locale: Some(def_loc.into()),
-                timezone: Some(tz),
-                carrier: Some(def_car.into()),
-                gps_lat: Some(lat),
-                gps_lon: Some(lon),
-                ..Default::default()
-            },
-        )?
-    } else {
-        return Err("Hãy gắn Proxy (HTTP/SOCKS5) và Kiểm tra Proxy trước để khớp vùng tự động.".to_string());
+        let updated = {
+            let conn = st.db.lock().unwrap();
+            let u = phones::update_phone_meta(
+                &conn,
+                &id,
+                phones::PhoneUpdateMeta {
+                    country: Some(country),
+                    locale: Some(def_loc.into()),
+                    timezone: Some(tz),
+                    carrier: Some(def_car.into()),
+                    gps_lat: Some(lat),
+                    gps_lon: Some(lon),
+                    ..Default::default()
+                },
+            )?;
+            db::log_event(
+                &conn,
+                "INFO",
+                "phone",
+                &format!("Follow-network matched '{}' -> {} ({})", u.name, u.country, u.timezone),
+            );
+            u
+        };
+
+        if let Ok(serial) = adb::resolve_online_serial(&phone.runtime, &phone.adb_serial) {
+            let _ = adb::adb_set_gps(&serial, updated.gps_lat, updated.gps_lon);
+            let _ = adb::adb_set_timezone(&serial, &updated.timezone);
+        }
+        Ok(updated)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn adb_devices() -> Result<Vec<adb::AdbDevice>, String> {
+    tauri::async_runtime::spawn_blocking(adb::list_adb_devices)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn resolve_phone_serial_lockfree(st: &AppState, id: &str) -> Result<String, String> {
+    let (rt, ser) = {
+        let conn = st.db.lock().unwrap();
+        let phone = phones::list_phones(&conn)?
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| "Không tìm thấy điện thoại".to_string())?;
+        (phone.runtime, phone.adb_serial)
     };
-
-    db::log_event(
-        &conn,
-        "INFO",
-        "phone",
-        &format!("Follow-network matched '{}' -> {} ({})", updated.name, updated.country, updated.timezone),
-    );
-    if let Ok(serial) = adb::resolve_online_serial(&phone_runtime, &phone_serial) {
-        let _ = adb::adb_set_gps(&serial, updated.gps_lat, updated.gps_lon);
-        let _ = adb::adb_set_timezone(&serial, &updated.timezone);
-    }
-    Ok(updated)
+    adb::resolve_online_serial(&rt, &ser)
 }
 
 #[tauri::command]
-fn adb_devices() -> Result<Vec<adb::AdbDevice>, String> {
-    adb::list_adb_devices()
-}
-
-fn resolve_phone_serial(state: &State<AppState>, id: &str) -> Result<String, String> {
-    let conn = state.db.lock().unwrap();
-    let phone = phones::list_phones(&conn)?
-        .into_iter()
-        .find(|p| p.id == id)
-        .ok_or_else(|| "Không tìm thấy điện thoại".to_string())?;
-    adb::resolve_online_serial(&phone.runtime, &phone.adb_serial)
+async fn adb_screenshot(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let serial = resolve_phone_serial_lockfree(&st, &id)?;
+        adb::adb_screenshot_base64(&serial)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn adb_screenshot(state: State<AppState>, id: String) -> Result<String, String> {
-    let serial = resolve_phone_serial(&state, &id)?;
-    adb::adb_screenshot_base64(&serial)
+async fn adb_info(state: State<'_, AppState>, id: String) -> Result<adb::DeviceInfo, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let serial = resolve_phone_serial_lockfree(&st, &id)?;
+        adb::adb_device_info(&serial)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn adb_info(state: State<AppState>, id: String) -> Result<adb::DeviceInfo, String> {
-    let serial = resolve_phone_serial(&state, &id)?;
-    adb::adb_device_info(&serial)
+async fn adb_tap(state: State<'_, AppState>, id: String, x: i32, y: i32) -> Result<(), String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let serial = resolve_phone_serial_lockfree(&st, &id)?;
+        adb::adb_tap(&serial, x, y)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn adb_tap(state: State<AppState>, id: String, x: i32, y: i32) -> Result<(), String> {
-    let serial = resolve_phone_serial(&state, &id)?;
-    adb::adb_tap(&serial, x, y)
+async fn adb_key(state: State<'_, AppState>, id: String, key: String) -> Result<(), String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let serial = resolve_phone_serial_lockfree(&st, &id)?;
+        adb::adb_key(&serial, &key)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn adb_key(state: State<AppState>, id: String, key: String) -> Result<(), String> {
-    let serial = resolve_phone_serial(&state, &id)?;
-    adb::adb_key(&serial, &key)
+async fn adb_text(state: State<'_, AppState>, id: String, text: String) -> Result<(), String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let serial = resolve_phone_serial_lockfree(&st, &id)?;
+        adb::adb_text(&serial, &text)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn adb_text(state: State<AppState>, id: String, text: String) -> Result<(), String> {
-    let serial = resolve_phone_serial(&state, &id)?;
-    adb::adb_text(&serial, &text)
+async fn adb_open_url(state: State<'_, AppState>, id: String, url: String) -> Result<(), String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let serial = resolve_phone_serial_lockfree(&st, &id)?;
+        adb::adb_open_url(&serial, &url)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn adb_open_url(state: State<AppState>, id: String, url: String) -> Result<(), String> {
-    let serial = resolve_phone_serial(&state, &id)?;
-    adb::adb_open_url(&serial, &url)
-}
-
-#[tauri::command]
-fn adb_install_apk(state: State<AppState>, id: String, apk_path: String) -> Result<String, String> {
-    let serial = resolve_phone_serial(&state, &id)?;
-    adb::adb_install_apk(&serial, &apk_path)
+async fn adb_install_apk(
+    state: State<'_, AppState>,
+    id: String,
+    apk_path: String,
+) -> Result<String, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let serial = resolve_phone_serial_lockfree(&st, &id)?;
+        adb::adb_install_apk(&serial, &apk_path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -583,33 +809,38 @@ fn phone_app_delete(state: State<AppState>, id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn phone_app_install_many(
-    state: State<AppState>,
+async fn phone_app_install_many(
+    state: State<'_, AppState>,
     app_id: String,
     phone_ids: Vec<String>,
 ) -> Result<usize, String> {
-    let (apk_path, targets) = {
-        let conn = state.db.lock().unwrap();
-        let app = phone_apps::list_apps(&conn)?
-            .into_iter()
-            .find(|a| a.id == app_id)
-            .ok_or_else(|| "Không tìm thấy APK trong kho".to_string())?;
-        let all_phones = phones::list_phones(&conn)?;
-        let matched: Vec<phones::PhoneProfile> = all_phones
-            .into_iter()
-            .filter(|p| phone_ids.contains(&p.id))
-            .collect();
-        (app.apk_path, matched)
-    };
-    let mut ok = 0usize;
-    for p in targets {
-        if let Ok(serial) = adb::resolve_online_serial(&p.runtime, &p.adb_serial) {
-            if phone_apps::install_app_on_serial(&serial, &apk_path).is_ok() {
-                ok += 1;
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (apk_path, targets) = {
+            let conn = st.db.lock().unwrap();
+            let app = phone_apps::list_apps(&conn)?
+                .into_iter()
+                .find(|a| a.id == app_id)
+                .ok_or_else(|| "Không tìm thấy APK trong kho".to_string())?;
+            let all_phones = phones::list_phones(&conn)?;
+            let matched: Vec<phones::PhoneProfile> = all_phones
+                .into_iter()
+                .filter(|p| phone_ids.contains(&p.id))
+                .collect();
+            (app.apk_path, matched)
+        };
+        let mut ok = 0usize;
+        for p in targets {
+            if let Ok(serial) = adb::resolve_online_serial(&p.runtime, &p.adb_serial) {
+                if phone_apps::install_app_on_serial(&serial, &apk_path).is_ok() {
+                    ok += 1;
+                }
             }
         }
-    }
-    Ok(ok)
+        Ok(ok)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -623,42 +854,47 @@ fn sync_arrange(columns: Option<i32>) -> Result<usize, String> {
 }
 
 #[tauri::command]
-fn sync_action(
-    state: State<AppState>,
+async fn sync_action(
+    state: State<'_, AppState>,
     phone_ids: Vec<String>,
     action: String,
     value: String,
 ) -> Result<usize, String> {
-    let all_phones = {
-        let conn = state.db.lock().unwrap();
-        phones::list_phones(&conn)?
-    };
-    let mut ok = 0usize;
-    for p in all_phones.into_iter().filter(|x| phone_ids.contains(&x.id)) {
-        if let Ok(serial) = adb::resolve_online_serial(&p.runtime, &p.adb_serial) {
-            let res = match action.as_str() {
-                "key" => adb::adb_key(&serial, &value),
-                "text" => adb::adb_text(&serial, &value),
-                "open-url" => adb::adb_open_url(&serial, &value),
-                "tap" => {
-                    let parts: Vec<i32> = value
-                        .split(',')
-                        .filter_map(|v| v.trim().parse().ok())
-                        .collect();
-                    if parts.len() == 2 {
-                        adb::adb_tap(&serial, parts[0], parts[1])
-                    } else {
-                        Err("Tọa độ tap không hợp lệ".into())
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let all_phones = {
+            let conn = st.db.lock().unwrap();
+            phones::list_phones(&conn)?
+        };
+        let mut ok = 0usize;
+        for p in all_phones.into_iter().filter(|x| phone_ids.contains(&x.id)) {
+            if let Ok(serial) = adb::resolve_online_serial(&p.runtime, &p.adb_serial) {
+                let res = match action.as_str() {
+                    "key" => adb::adb_key(&serial, &value),
+                    "text" => adb::adb_text(&serial, &value),
+                    "open-url" => adb::adb_open_url(&serial, &value),
+                    "tap" => {
+                        let parts: Vec<i32> = value
+                            .split(',')
+                            .filter_map(|v| v.trim().parse().ok())
+                            .collect();
+                        if parts.len() == 2 {
+                            adb::adb_tap(&serial, parts[0], parts[1])
+                        } else {
+                            Err("Tọa độ tap không hợp lệ".into())
+                        }
                     }
+                    _ => Err("Lệnh không hỗ trợ".into()),
+                };
+                if res.is_ok() {
+                    ok += 1;
                 }
-                _ => Err("Lệnh không hỗ trợ".into()),
-            };
-            if res.is_ok() {
-                ok += 1;
             }
         }
-    }
-    Ok(ok)
+        Ok(ok)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -698,11 +934,38 @@ fn proxy_delete(state: State<AppState>, id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn proxy_check(state: State<AppState>, id: String) -> Result<proxies::ProxyCheckResult, String> {
-    let conn = state.db.lock().unwrap();
-    let res = proxies::check_proxy_tcp(&conn, &id)?;
-    db::log_event(&conn, if res.ok { "INFO" } else { "WARN" }, "proxy", &format!("Proxy {id}: {}", res.detail));
-    Ok(res)
+async fn proxy_check(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<proxies::ProxyCheckResult, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (px, pw) = {
+            let conn = st.db.lock().unwrap();
+            let px = proxies::list_proxies(&conn)?
+                .into_iter()
+                .find(|p| p.id == id)
+                .ok_or_else(|| "Không tìm thấy proxy".to_string())?;
+            let pw = credentials::read_proxy_secret(&id)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    conn.query_row("SELECT value FROM proxy_secrets WHERE account = ?1", [&id], |r| r.get(0))
+                        .ok()
+                })
+                .unwrap_or_default();
+            (px, pw)
+        };
+        let res = proxies::check_proxy_adhoc(&id, &px.protocol, &px.host, px.port, &px.username, &pw)?;
+        let conn = st.db.lock().unwrap();
+        if res.ok {
+            proxies::update_proxy_check_result(&conn, &id, &res);
+        }
+        db::log_event(&conn, if res.ok { "INFO" } else { "WARN" }, "proxy", &format!("Proxy {id}: {}", res.detail));
+        Ok(res)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -711,15 +974,38 @@ fn vm_environment_status() -> qemu_runner::VmEnvironmentStatus {
 }
 
 #[tauri::command]
-fn vm_luks_status() -> qemu_runner::LuksOverlayInfo {
-    qemu_runner::inspect_luks_overlay()
+async fn vm_luks_status() -> Result<qemu_runner::LuksOverlayInfo, String> {
+    tauri::async_runtime::spawn_blocking(qemu_runner::inspect_luks_overlay)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn vm_luks_create(state: State<AppState>, size_mb: Option<u32>) -> Result<qemu_runner::LuksOverlayInfo, String> {
-    let conn = state.db.lock().unwrap();
-    let path = qemu_runner::default_luks_overlay_path();
-    qemu_runner::create_luks_overlay_image(&conn, &path, size_mb.unwrap_or(64))
+async fn vm_luks_create(
+    state: State<'_, AppState>,
+    size_mb: Option<u32>,
+) -> Result<qemu_runner::LuksOverlayInfo, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = st.db.lock().unwrap();
+        let path = qemu_runner::default_luks_overlay_path();
+        qemu_runner::create_luks_overlay_image(&conn, &path, size_mb.unwrap_or(64))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn vm_luks_verify_pipe(state: State<'_, AppState>) -> Result<String, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let conn = st.db.lock().unwrap();
+        let out = qemu_runner::verify_luks_named_pipe_unlock(&conn)?;
+        db::log_event(&conn, "INFO", "luks", "Verified QEMU LUKS unlock over Windows Named Pipe");
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -749,14 +1035,52 @@ fn logs_clear(state: State<AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn ai_config_get(state: State<AppState>) -> Value {
+    let conn = state.db.lock().unwrap();
+    let base_url = db::get_setting(&conn, "ai_base_url").unwrap_or_default();
+    let model = db::get_setting(&conn, "ai_model").unwrap_or_default();
+    let has_key = credentials::read_ai_secret()
+        .ok()
+        .flatten()
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
+    json!({
+        "configured": !base_url.trim().is_empty(),
+        "base_url": base_url,
+        "model": model,
+        "has_api_key": has_key,
+    })
+}
+
+#[tauri::command]
+fn ai_config_set(
+    state: State<AppState>,
+    base_url: String,
+    model: String,
+    api_key: Option<String>,
+) -> Result<(), String> {
+    let conn = state.db.lock().unwrap();
+    db::set_setting(&conn, "ai_base_url", base_url.trim()).map_err(|e| e.to_string())?;
+    db::set_setting(&conn, "ai_model", model.trim()).map_err(|e| e.to_string())?;
+    if let Some(k) = api_key {
+        if !k.trim().is_empty() {
+            let _ = credentials::save_ai_secret(k.trim());
+        }
+    }
+    db::log_event(&conn, "INFO", "ai", &format!("Saved AI provider URL: {}", base_url.trim()));
+    Ok(())
+}
+
+#[tauri::command]
 fn api_settings(state: State<AppState>) -> Result<Value, String> {
     let conn = state.db.lock().unwrap();
     let token = db::get_api_token(&conn).map_err(|e| e.to_string())?;
+    let port = state.current_api_port();
     Ok(json!({
-        "port": 51790,
+        "port": port,
         "token": token,
         "dataRoot": state.data_root.to_string_lossy(),
-        "mcpConfig": mcp::build_mcp_config(51790, &token)
+        "mcpConfig": mcp::build_mcp_config(port, &token)
     }))
 }
 
@@ -781,6 +1105,10 @@ fn open_data_folder(state: State<AppState>) -> Result<(), String> {
 }
 
 fn main() {
+    if !androidhub_core::try_acquire_single_instance() {
+        return;
+    }
+
     let state = AppState::init(None).expect("Failed to initialize AndroidHub AppState");
     let api_state = state.clone();
 
@@ -837,9 +1165,12 @@ fn main() {
             vm_environment_status,
             vm_luks_status,
             vm_luks_create,
+            vm_luks_verify_pipe,
             vm_import_iso,
             logs_list,
             logs_clear,
+            ai_config_get,
+            ai_config_set,
             api_settings,
             regenerate_token,
             open_data_folder,

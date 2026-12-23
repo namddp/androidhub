@@ -1,7 +1,9 @@
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -37,6 +39,58 @@ pub fn hidden_command(program: &PathBuf) -> Command {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
+}
+
+/// Runs a command with a hard wall-clock timeout and non-deadlocking stdout/stderr capture.
+pub fn run_command_with_timeout(cmd: &mut Command, timeout_secs: u64) -> Result<Output, String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("Không chạy được tiến trình: {e}"))?;
+    let pid = child.id();
+
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = out_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = err_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_pid(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("Lệnh quá thời gian ({timeout_secs}s) và đã tự hủy."));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                kill_pid(pid);
+                return Err(format!("Lỗi chờ tiến trình: {e}"));
+            }
+        }
+    };
+
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 pub fn find_android_sdk() -> Option<PathBuf> {
@@ -79,10 +133,9 @@ pub fn find_emulator() -> Result<(PathBuf, PathBuf), String> {
 
 pub fn list_adb_devices() -> Result<Vec<AdbDevice>, String> {
     let adb = find_adb()?;
-    let out = hidden_command(&adb)
-        .args(["devices", "-l"])
-        .output()
-        .map_err(|e| format!("Không chạy được adb: {e}"))?;
+    let mut cmd = hidden_command(&adb);
+    cmd.args(["devices", "-l"]);
+    let out = run_command_with_timeout(&mut cmd, 8)?;
 
     let text = String::from_utf8_lossy(&out.stdout);
     let mut list = Vec::new();
@@ -125,10 +178,9 @@ pub fn find_serial_for_avd(avd_name: &str) -> Option<String> {
         if dev.state != "device" || !dev.serial.starts_with("emulator-") {
             continue;
         }
-        let out = hidden_command(&adb)
-            .args(["-s", &dev.serial, "emu", "avd", "name"])
-            .output()
-            .ok()?;
+        let mut cmd = hidden_command(&adb);
+        cmd.args(["-s", &dev.serial, "emu", "avd", "name"]);
+        let out = run_command_with_timeout(&mut cmd, 5).ok()?;
         let first_line = String::from_utf8_lossy(&out.stdout)
             .lines()
             .next()
@@ -158,16 +210,32 @@ pub fn resolve_online_serial(runtime: &str, stored_serial: &str) -> Result<Strin
 }
 
 pub fn adb_shell(serial: &str, args: &[&str]) -> Result<String, String> {
+    adb_shell_timeout(serial, args, 15)
+}
+
+pub fn adb_shell_timeout(serial: &str, args: &[&str], timeout_secs: u64) -> Result<String, String> {
     let adb = find_adb()?;
     let mut cmd = hidden_command(&adb);
     cmd.args(["-s", serial, "shell"]);
     cmd.args(args);
-    let out = cmd.output().map_err(|e| format!("Lỗi adb shell: {e}"))?;
+    let out = run_command_with_timeout(&mut cmd, timeout_secs)?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("ADB lỗi: {}", err.trim()));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let msg = if err.trim().is_empty() {
+            stdout.trim()
+        } else {
+            err.trim()
+        };
+        return Err(format!("ADB lỗi: {msg}"));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+pub fn adb_is_root(serial: &str) -> bool {
+    adb_shell_timeout(serial, &["id"], 6)
+        .map(|s| s.contains("uid=0"))
+        .unwrap_or(false)
 }
 
 pub fn adb_tap(serial: &str, x: i32, y: i32) -> Result<(), String> {
@@ -233,12 +301,48 @@ pub fn adb_open_url(serial: &str, url: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn adb_open_app(serial: &str, package: &str) -> Result<String, String> {
+    let clean: String = package
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_')
+        .collect();
+    if clean.is_empty() {
+        return Err("Tên package không hợp lệ".into());
+    }
+    adb_shell(
+        serial,
+        &["monkey", "-p", &clean, "-c", "android.intent.category.LAUNCHER", "1"],
+    )
+}
+
+pub fn adb_force_stop(serial: &str, package: &str) -> Result<(), String> {
+    let clean: String = package
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_')
+        .collect();
+    if clean.is_empty() {
+        return Err("Tên package không hợp lệ".into());
+    }
+    adb_shell(serial, &["am", "force-stop", &clean])?;
+    Ok(())
+}
+
+pub fn adb_clear_data(serial: &str, package: &str) -> Result<String, String> {
+    let clean: String = package
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_')
+        .collect();
+    if clean.is_empty() {
+        return Err("Tên package không hợp lệ".into());
+    }
+    adb_shell(serial, &["pm", "clear", &clean])
+}
+
 pub fn adb_install_apk(serial: &str, apk_path: &str) -> Result<String, String> {
     let adb = find_adb()?;
-    let out = hidden_command(&adb)
-        .args(["-s", serial, "install", "-r", apk_path])
-        .output()
-        .map_err(|e| format!("Lỗi cài APK: {e}"))?;
+    let mut cmd = hidden_command(&adb);
+    cmd.args(["-s", serial, "install", "-r", apk_path]);
+    let out = run_command_with_timeout(&mut cmd, 90)?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     if !out.status.success() {
@@ -249,12 +353,9 @@ pub fn adb_install_apk(serial: &str, apk_path: &str) -> Result<String, String> {
 
 pub fn adb_screenshot_base64(serial: &str) -> Result<String, String> {
     let adb = find_adb()?;
-    let out = hidden_command(&adb)
-        .args(["-s", serial, "exec-out", "screencap", "-p"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("Lỗi chụp màn hình: {e}"))?;
+    let mut cmd = hidden_command(&adb);
+    cmd.args(["-s", serial, "exec-out", "screencap", "-p"]);
+    let out = run_command_with_timeout(&mut cmd, 15)?;
     if !out.status.success() || out.stdout.is_empty() {
         return Err(format!(
             "Không chụp được màn hình: {}",
@@ -265,13 +366,14 @@ pub fn adb_screenshot_base64(serial: &str) -> Result<String, String> {
 }
 
 pub fn adb_device_info(serial: &str) -> Result<DeviceInfo, String> {
-    let raw = adb_shell(
+    let raw = adb_shell_timeout(
         serial,
         &[
             "sh",
             "-c",
             "echo M=$(getprop ro.product.manufacturer); echo O=$(getprop ro.product.model); echo R=$(getprop ro.build.version.release); echo S=$(getprop ro.build.version.sdk); echo W=$(wm size | tail -n 1); echo B=$(dumpsys battery | grep level | head -n 1); echo U=$(uptime -p 2>/dev/null || uptime)",
         ],
+        10,
     )?;
     let mut info = DeviceInfo {
         serial: serial.to_string(),
@@ -305,19 +407,18 @@ pub fn adb_device_info(serial: &str) -> Result<DeviceInfo, String> {
 
 pub fn adb_emu_kill(serial: &str) -> Result<(), String> {
     let adb = find_adb()?;
-    let _ = hidden_command(&adb)
-        .args(["-s", serial, "emu", "kill"])
-        .output();
+    let mut cmd = hidden_command(&adb);
+    cmd.args(["-s", serial, "emu", "kill"]);
+    let _ = run_command_with_timeout(&mut cmd, 8);
     Ok(())
 }
 
 pub fn adb_set_gps(serial: &str, lat: f64, lon: f64) -> Result<(), String> {
     if serial.starts_with("emulator-") {
         let adb = find_adb()?;
-        let out = hidden_command(&adb)
-            .args(["-s", serial, "emu", "geo", "fix", &lon.to_string(), &lat.to_string()])
-            .output()
-            .map_err(|e| format!("Lỗi đặt GPS: {e}"))?;
+        let mut cmd = hidden_command(&adb);
+        cmd.args(["-s", serial, "emu", "geo", "fix", &lon.to_string(), &lat.to_string()]);
+        let out = run_command_with_timeout(&mut cmd, 8)?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
@@ -337,9 +438,9 @@ pub fn adb_set_gps(serial: &str, lat: f64, lon: f64) -> Result<(), String> {
 }
 
 pub fn adb_set_timezone(serial: &str, timezone: &str) -> Result<(), String> {
-    let _ = adb_shell(serial, &["settings", "put", "global", "auto_time_zone", "0"]);
-    let _ = adb_shell(serial, &["setprop", "persist.sys.timezone", timezone]);
-    let _ = adb_shell(serial, &["service", "call", "alarm", "3", "s16", timezone]);
+    let _ = adb_shell_timeout(serial, &["settings", "put", "global", "auto_time_zone", "0"], 8);
+    let _ = adb_shell_timeout(serial, &["setprop", "persist.sys.timezone", timezone], 8);
+    let _ = adb_shell_timeout(serial, &["service", "call", "alarm", "3", "s16", timezone], 8);
     Ok(())
 }
 

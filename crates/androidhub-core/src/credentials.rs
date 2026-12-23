@@ -79,3 +79,11 @@ pub fn save_luks_secret(name: &str, secret: &str) -> Result<(), String> {
 pub fn read_luks_secret(name: &str) -> Result<Option<String>, String> {
     read_generic_secret(&format!("org.androidhub.luks/{name}"))
 }
+
+pub fn save_ai_secret(secret: &str) -> Result<(), String> {
+    save_generic_secret("org.androidhub.ai/api_key", secret)
+}
+
+pub fn read_ai_secret() -> Result<Option<String>, String> {
+    read_generic_secret("org.androidhub.ai/api_key")
+}

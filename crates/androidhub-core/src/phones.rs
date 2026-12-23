@@ -129,6 +129,44 @@ pub fn country_sim_meta(country: &str) -> (&'static str, &'static str, &'static 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartPhoneOutcome {
+    Booting,
+    AlreadyRunning,
+}
+
+pub fn list_sim_carriers() -> Value {
+    let codes = ["JP", "US", "VN", "KR", "SG", "GB", "DE", "FR", "TH", "ID", "AU", "CA"];
+    let items: Vec<Value> = codes
+        .into_iter()
+        .map(|code| {
+            let (locale, timezone, carrier, lat, lon) = country_defaults(code);
+            let (mcc, mnc, prefix) = country_sim_meta(code);
+            json!({
+                "country": code,
+                "carrier": carrier,
+                "mcc": mcc,
+                "mnc": mnc,
+                "numeric": format!("{mcc}{mnc}"),
+                "dial_prefix": prefix,
+                "locale": locale,
+                "timezone": timezone,
+                "lat": lat,
+                "lon": lon,
+            })
+        })
+        .collect();
+    json!(items)
+}
+
+pub fn normalize_avd_platform(platform: &str) -> &'static str {
+    if platform == "android-37.0" {
+        "android-37.0"
+    } else {
+        "android-35"
+    }
+}
+
 pub fn random_uptime_days() -> i64 {
     let mut rng = rand::rng();
     rng.random_range(10..=30)
@@ -423,7 +461,7 @@ pub fn create_isolated_avd(phone_id: &str, preset: &str, platform: &str) -> Resu
         .trim_start_matches("\\\\?\\")
         .to_string();
 
-    let (target, sysdir, tag_id, tag_display, playstore) = if platform == "android-37.0" {
+    let (target, sysdir, tag_id, tag_display, playstore) = if normalize_avd_platform(platform) == "android-37.0" {
         (
             "android-37.0",
             "system-images\\android-37.0\\google_apis_playstore\\x86_64\\",
@@ -509,26 +547,31 @@ pub fn remove_isolated_avd(avd_name: &str) {
     }
 }
 
-pub fn start_phone_process(
-    phone: &mut PhoneProfile,
-    data_root: &Path,
-    conn: &Connection,
-    running_map: &mut HashMap<String, u32>,
-    running_modems: &mut HashMap<String, u32>,
-) -> Result<(), String> {
-    start_phone_process_with_proxy(phone, data_root, conn, running_map, running_modems, None, false)
-}
-
+/// Lock-free phone launcher: never holds SQLite Mutex across adb/emulator/qemu subprocess calls.
 pub fn start_phone_process_with_proxy(
     phone: &mut PhoneProfile,
     data_root: &Path,
-    conn: &Connection,
-    running_map: &mut HashMap<String, u32>,
-    running_modems: &mut HashMap<String, u32>,
+    db: &std::sync::Arc<std::sync::Mutex<Connection>>,
+    running_map: &std::sync::Arc<std::sync::Mutex<HashMap<String, u32>>>,
+    running_modems: &std::sync::Arc<std::sync::Mutex<HashMap<String, u32>>>,
     local_proxy_port: Option<u16>,
     headless_scrcpy: bool,
-) -> Result<(), String> {
-    ensure_phone_sim_json(conn, data_root, phone);
+) -> Result<StartPhoneOutcome, String> {
+    {
+        let conn = db.lock().unwrap();
+        ensure_phone_sim_json(&conn, data_root, phone);
+        if phone.runtime == "avd" {
+            let norm = normalize_avd_platform(&phone.platform);
+            if phone.platform != norm {
+                let _ = conn.execute(
+                    "UPDATE phones SET platform = ?1 WHERE id = ?2",
+                    params![norm, phone.id],
+                );
+                phone.platform = norm.to_string();
+            }
+        }
+    }
+
     let sim: Value = serde_json::from_str(&phone.sim_json).unwrap_or(Value::Null);
     let dev_serial = sim
         .get("serial")
@@ -553,11 +596,11 @@ pub fn start_phone_process_with_proxy(
         let adb_port = phone_runtime::pick_free_port(6300);
         let modem_port = phone_runtime::pick_free_port(30100);
 
-        if let Some(old_mpid) = running_modems.remove(&phone.id) {
+        if let Some(old_mpid) = running_modems.lock().unwrap().remove(&phone.id) {
             adb::kill_pid(old_mpid);
         }
         if let Some(mpid) = qemu_runner::spawn_modem_sim(data_root, &phone.id, modem_port) {
-            running_modems.insert(phone.id.clone(), mpid);
+            running_modems.lock().unwrap().insert(phone.id.clone(), mpid);
         }
 
         if status.kernel_ready && status.initrd_ready && status.rootfs_ready {
@@ -572,9 +615,11 @@ pub fn start_phone_process_with_proxy(
             }
             let luks_path = qemu_runner::default_luks_overlay_path();
             let luks_pipe = if luks_path.exists() {
-                qemu_runner::get_or_create_luks_passphrase(conn)
-                    .ok()
-                    .and_then(|pass| qemu_runner::spawn_luks_secret_pipe(&pass).ok())
+                let pass = {
+                    let conn = db.lock().unwrap();
+                    qemu_runner::get_or_create_luks_passphrase(&conn).ok()
+                };
+                pass.and_then(|p| qemu_runner::spawn_luks_secret_pipe(&p).ok())
             } else {
                 None
             };
@@ -595,7 +640,7 @@ pub fn start_phone_process_with_proxy(
                 .args(&args)
                 .spawn()
                 .map_err(|e| format!("Không chạy được QEMU: {e}"))?;
-            running_map.insert(phone.id.clone(), child.id());
+            running_map.lock().unwrap().insert(phone.id.clone(), child.id());
         } else if status.iso_ready {
             if !status.qemu_img_path.is_empty() {
                 qemu_runner::create_qcow2_disk(Path::new(&status.qemu_img_path), &overlay, None)?;
@@ -612,35 +657,46 @@ pub fn start_phone_process_with_proxy(
                 .args(&args)
                 .spawn()
                 .map_err(|e| format!("Không chạy được QEMU ISO: {e}"))?;
-            running_map.insert(phone.id.clone(), child.id());
+            running_map.lock().unwrap().insert(phone.id.clone(), child.id());
         } else {
             return Err(format!(
-                "QEMU đã sẵn sàng nhưng chưa có file ảnh Android (ISO BlissOS hoặc rootfs.img) trong '{}'. Vào tab 'Môi trường QEMU / VM' để nạp file ISO hoặc chọn động cơ QEMU-AVD.",
+                "QEMU đã sẵn sàng nhưng chưa có ảnh boot Android (bzImage + initrd.img + rootfs.img hoặc file ISO) trong '{}'. Hãy chạy runtime/kernel/build_vm_pack.sh trên Linux/WSL2 hoặc nạp ISO, hoặc dùng động cơ QEMU-AVD.",
                 status.vm_pack_dir
             ));
         }
 
         let serial = format!("127.0.0.1:{adb_port}");
-        set_phone_serial(conn, &phone.id, &serial)?;
+        {
+            let conn = db.lock().unwrap();
+            set_phone_serial(&conn, &phone.id, &serial)?;
+            set_phone_state(&conn, &phone.id, "booting")?;
+        }
         phone.adb_serial = serial;
-        set_phone_state(conn, &phone.id, "booting")?;
-        return Ok(());
+        return Ok(StartPhoneOutcome::Booting);
     } else if phone.runtime == "avd" {
         if phone.adb_serial.trim().is_empty() || !phone.adb_serial.starts_with("ah_") {
             let avd_name = create_isolated_avd(&phone.id, &phone.preset, &phone.platform)?;
-            set_phone_serial(conn, &phone.id, &avd_name)?;
+            {
+                let conn = db.lock().unwrap();
+                set_phone_serial(&conn, &phone.id, &avd_name)?;
+            }
             phone.adb_serial = avd_name;
         }
         if adb::find_serial_for_avd(&phone.adb_serial).is_some() {
-            set_phone_state(conn, &phone.id, "running")?;
-            return Ok(());
+            let conn = db.lock().unwrap();
+            set_phone_state(&conn, &phone.id, "running")?;
+            return Ok(StartPhoneOutcome::AlreadyRunning);
         }
-        phone_runtime::sync_avd_modem_operator(phone);
         let (emu, sdk_root) = adb::find_emulator()?;
+        let icc_xml = phone_runtime::prepare_avd_icc_profile(data_root, Some(&sdk_root), phone);
+
         let mut cmd = adb::hidden_command(&emu);
         cmd.env("ANDROID_SDK_ROOT", &sdk_root)
             .env("ANDROID_HOME", &sdk_root)
             .args(["-avd", &phone.adb_serial, "-no-snapshot-load", "-gpu", "host"]);
+        if let Some(icc) = icc_xml {
+            cmd.args(["-icc-profile", &icc.to_string_lossy()]);
+        }
         if headless_scrcpy {
             cmd.arg("-no-window");
         }
@@ -652,25 +708,33 @@ pub fn start_phone_process_with_proxy(
         let child = cmd
             .spawn()
             .map_err(|e| format!("Không mở được emulator: {e}"))?;
-        running_map.insert(phone.id.clone(), child.id());
-        set_phone_state(conn, &phone.id, "booting")?;
-        return Ok(());
+        running_map.lock().unwrap().insert(phone.id.clone(), child.id());
+        {
+            let conn = db.lock().unwrap();
+            set_phone_state(&conn, &phone.id, "booting")?;
+        }
+        return Ok(StartPhoneOutcome::Booting);
     }
-    set_phone_state(conn, &phone.id, "running")
+    {
+        let conn = db.lock().unwrap();
+        set_phone_state(&conn, &phone.id, "running")?;
+    }
+    Ok(StartPhoneOutcome::AlreadyRunning)
 }
 
 pub fn stop_phone_process(
     phone: &PhoneProfile,
-    conn: &Connection,
-    running_map: &mut HashMap<String, u32>,
+    db: &std::sync::Arc<std::sync::Mutex<Connection>>,
+    running_map: &std::sync::Arc<std::sync::Mutex<HashMap<String, u32>>>,
 ) -> Result<(), String> {
     if phone.runtime == "avd" {
         if let Some(serial) = adb::find_serial_for_avd(&phone.adb_serial) {
             let _ = adb::adb_emu_kill(&serial);
         }
     }
-    if let Some(pid) = running_map.remove(&phone.id) {
+    if let Some(pid) = running_map.lock().unwrap().remove(&phone.id) {
         adb::kill_pid(pid);
     }
-    set_phone_state(conn, &phone.id, "stopped")
+    let conn = db.lock().unwrap();
+    set_phone_state(&conn, &phone.id, "stopped")
 }

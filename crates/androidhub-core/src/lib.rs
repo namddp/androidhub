@@ -13,6 +13,7 @@ pub mod window_sync;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
 
@@ -20,6 +21,7 @@ use tokio::sync::RwLock;
 pub struct AppState {
     pub data_root: PathBuf,
     pub db: Arc<Mutex<rusqlite::Connection>>,
+    pub api_port: Arc<Mutex<u16>>,
     pub operations: Arc<RwLock<HashMap<String, OperationStatus>>>,
     pub running_phones: Arc<Mutex<HashMap<String, u32>>>,
     pub running_profiles: Arc<Mutex<HashMap<String, u32>>>,
@@ -27,6 +29,29 @@ pub struct AppState {
     pub running_proxies: Arc<Mutex<HashMap<String, u32>>>,
     pub running_viewers: Arc<Mutex<HashMap<String, u32>>>,
     pub running_modems: Arc<Mutex<HashMap<String, u32>>>,
+    pub provisioner_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+}
+
+impl AppState {
+    pub fn cancel_provisioner(&self, phone_id: &str) {
+        if let Ok(mut map) = self.provisioner_cancels.lock() {
+            if let Some(flag) = map.remove(phone_id) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    pub fn new_provisioner_cancel(&self, phone_id: &str) -> Arc<AtomicBool> {
+        let mut map = self.provisioner_cancels.lock().unwrap();
+        if let Some(old) = map.insert(phone_id.to_string(), Arc::new(AtomicBool::new(false))) {
+            old.store(true, Ordering::SeqCst);
+        }
+        map.get(phone_id).unwrap().clone()
+    }
+
+    pub fn current_api_port(&self) -> u16 {
+        *self.api_port.lock().unwrap()
+    }
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -69,6 +94,7 @@ impl AppState {
         Ok(Self {
             data_root: root,
             db: Arc::new(Mutex::new(conn)),
+            api_port: Arc::new(Mutex::new(51790)),
             operations: Arc::new(RwLock::new(HashMap::new())),
             running_phones: Arc::new(Mutex::new(HashMap::new())),
             running_profiles: Arc::new(Mutex::new(HashMap::new())),
@@ -76,8 +102,35 @@ impl AppState {
             running_proxies: Arc::new(Mutex::new(HashMap::new())),
             running_viewers: Arc::new(Mutex::new(HashMap::new())),
             running_modems: Arc::new(Mutex::new(HashMap::new())),
+            provisioner_cancels: Arc::new(Mutex::new(HashMap::new())),
         })
     }
+}
+
+/// Returns Ok(true) if this is the single primary desktop instance, Ok(false) if another copy is already running.
+#[cfg(windows)]
+pub fn try_acquire_single_instance() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+
+    let name: Vec<u16> = "Local\\AndroidHub_SingleInstance_Mutex"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    unsafe {
+        let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr()));
+        if handle.is_err() {
+            return true;
+        }
+        // Intentionally leak mutex handle for the lifetime of the process
+        GetLastError() != ERROR_ALREADY_EXISTS
+    }
+}
+
+#[cfg(not(windows))]
+pub fn try_acquire_single_instance() -> bool {
+    true
 }
 
 pub fn default_data_root() -> PathBuf {
@@ -215,25 +268,44 @@ mod tests {
 
     #[test]
     fn test_mcp_jsonrpc_and_origin_guard() {
+        assert!(api::is_allowed_host("127.0.0.1:51790"));
+        assert!(api::is_allowed_host("localhost:51790"));
+        assert!(!api::is_allowed_host("evil.com"));
+        assert!(!api::is_allowed_host(""));
         assert!(api::is_allowed_origin("http://127.0.0.1:1420"));
         assert!(api::is_allowed_origin("http://tauri.localhost"));
         assert!(!api::is_allowed_origin("https://evil.example.com"));
+        assert_eq!(phones::normalize_avd_platform("android14"), "android-35");
+        assert_eq!(phones::normalize_avd_platform("android-37.0"), "android-37.0");
+        assert_eq!(phones::list_sim_carriers().as_array().unwrap().len(), 12);
 
         let tmp = std::env::temp_dir().join(format!("android_hub_mcp_{}", uuid::Uuid::new_v4()));
         let state = AppState::init(Some(tmp.clone())).expect("init state");
 
         let init_resp = mcp::handle_mcp_request(
             &state,
-            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18" }
+            }),
         );
         assert_eq!(init_resp["result"]["serverInfo"]["name"], "androidhub");
+        assert_eq!(init_resp["result"]["protocolVersion"], "2025-06-18");
 
         let tools_resp = mcp::handle_mcp_request(
             &state,
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
         );
         let tools = tools_resp["result"]["tools"].as_array().unwrap();
-        assert!(tools.len() >= 18);
+        assert!(tools.len() >= 24);
+
+        let res_resp = mcp::handle_mcp_request(
+            &state,
+            json!({ "jsonrpc": "2.0", "id": 4, "method": "resources/list" }),
+        );
+        assert_eq!(res_resp["result"]["resources"].as_array().unwrap().len(), 3);
 
         let call_resp = mcp::handle_mcp_request(
             &state,
@@ -268,6 +340,8 @@ mod tests {
         assert!(args.contains(&"whpx".to_string()));
         assert!(args.iter().any(|a| a.contains("secret,id=ovlsec,file=\\\\.\\pipe\\ah-ovl-test")));
         assert!(args.iter().any(|a| a.contains("format=luks,key-secret=ovlsec,readonly=on")));
+        assert!(args.iter().any(|a| a.contains("androidboot.hardware=redroid")));
+        assert!(args.iter().any(|a| a.contains("vendor=SAMSUNG,product=KLUG8UHDB-B0E1")));
         assert!(args.iter().any(|a| a.contains("androidhub.boot_offset_sec=1555200")));
     }
 }

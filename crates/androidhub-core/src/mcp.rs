@@ -114,6 +114,30 @@ pub fn mcp_tool_definitions() -> Value {
             }
         },
         {
+            "name": "adb_open_app",
+            "description": "Launch an Android app package on a running phone",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "package": { "type": "string" }
+                },
+                "required": ["id", "package"]
+            }
+        },
+        {
+            "name": "adb_force_stop",
+            "description": "Force-stop an Android app package on a running phone",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "package": { "type": "string" }
+                },
+                "required": ["id", "package"]
+            }
+        },
+        {
             "name": "set_phone_gps",
             "description": "Set GPS latitude and longitude on a phone",
             "inputSchema": {
@@ -137,10 +161,22 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "apply_phone_identity",
-            "description": "Apply current hardware/SIM/uptime identity immediately to a running phone",
+            "description": "Apply current hardware/SIM/uptime identity immediately to a running phone (requires root)",
             "inputSchema": {
                 "type": "object",
                 "properties": { "id": { "type": "string" } },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "rotate_phone_proxy",
+            "description": "Rotate a phone to its next pooled proxy and live-restart sing-box",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "index": { "type": "integer" }
+                },
                 "required": ["id"]
             }
         },
@@ -174,6 +210,30 @@ pub fn mcp_tool_definitions() -> Value {
                 "type": "object",
                 "properties": { "id": { "type": "string" } },
                 "required": ["id"]
+            }
+        },
+        {
+            "name": "browser_navigate",
+            "description": "Navigate a running Browser Profile tab to a URL via live CDP WebSocket",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "url": { "type": "string" }
+                },
+                "required": ["id", "url"]
+            }
+        },
+        {
+            "name": "browser_evaluate",
+            "description": "Evaluate JavaScript inside a running Browser Profile via live CDP WebSocket",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "expression": { "type": "string" }
+                },
+                "required": ["id", "expression"]
             }
         },
         {
@@ -217,13 +277,16 @@ fn rpc_err(id: Value, code: i32, message: &str) -> Value {
     })
 }
 
-fn resolve_phone_serial_sync(state: &AppState, id: &str) -> Result<String, String> {
-    let conn = state.db.lock().unwrap();
-    let phone = phones::list_phones(&conn)?
-        .into_iter()
-        .find(|p| p.id == id)
-        .ok_or_else(|| "phone_not_found".to_string())?;
-    adb::resolve_online_serial(&phone.runtime, &phone.adb_serial)
+fn resolve_phone_serial_lockfree(state: &AppState, id: &str) -> Result<String, String> {
+    let (runtime, stored_serial) = {
+        let conn = state.db.lock().unwrap();
+        let phone = phones::list_phones(&conn)?
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| "phone_not_found".to_string())?;
+        (phone.runtime, phone.adb_serial)
+    };
+    adb::resolve_online_serial(&runtime, &stored_serial)
 }
 
 fn call_tool(state: &AppState, name: &str, args: &Value) -> Result<Value, String> {
@@ -246,48 +309,52 @@ fn call_tool(state: &AppState, name: &str, args: &Value) -> Result<Value, String
         "start_phone" => {
             let id = id_arg("id")?;
             let scrcpy_ready = qemu_runner::inspect_vm_environment().scrcpy_ready;
-            let (p, lp) = {
+            let mut phone = {
                 let conn = state.db.lock().unwrap();
-                let mut running = state.running_phones.lock().unwrap();
-                let mut modems = state.running_modems.lock().unwrap();
-                let mut running_px = state.running_proxies.lock().unwrap();
-                let mut phone = phones::list_phones(&conn)?
+                phones::list_phones(&conn)?
                     .into_iter()
                     .find(|x| x.id == id)
-                    .ok_or_else(|| "phone_not_found".to_string())?;
-                let lp = phone_runtime::start_singbox_for_phone(
-                    &state.data_root,
-                    &conn,
-                    &phone,
-                    &mut running_px,
-                )?;
-                phones::start_phone_process_with_proxy(
-                    &mut phone,
-                    &state.data_root,
-                    &conn,
-                    &mut running,
-                    &mut modems,
-                    lp,
-                    scrcpy_ready,
-                )?;
-                (phone, lp)
+                    .ok_or_else(|| "phone_not_found".to_string())?
             };
-            if p.runtime == "avd" || p.runtime == "qemu-redroid" {
+            let lp = phone_runtime::start_singbox_for_phone(
+                &state.data_root,
+                &state.db,
+                &phone,
+                &state.running_proxies,
+            )?;
+            let outcome = phones::start_phone_process_with_proxy(
+                &mut phone,
+                &state.data_root,
+                &state.db,
+                &state.running_phones,
+                &state.running_modems,
+                lp,
+                scrcpy_ready,
+            )?;
+            if outcome == phones::StartPhoneOutcome::Booting
+                && (phone.runtime == "avd" || phone.runtime == "qemu-redroid")
+            {
+                let cancel = state.new_provisioner_cancel(&phone.id);
                 phone_runtime::spawn_boot_provisioner(
                     state.data_root.clone(),
                     state.db.clone(),
                     state.running_viewers.clone(),
-                    p,
+                    phone,
                     lp,
                     scrcpy_ready,
+                    cancel,
                 );
             }
-            Ok(json!({ "ok": true, "id": id, "state": "booting" }))
+            let st = if outcome == phones::StartPhoneOutcome::AlreadyRunning {
+                "running"
+            } else {
+                "booting"
+            };
+            Ok(json!({ "ok": true, "id": id, "state": st }))
         }
         "stop_phone" => {
             let id = id_arg("id")?;
-            let conn = state.db.lock().unwrap();
-            let mut running = state.running_phones.lock().unwrap();
+            state.cancel_provisioner(&id);
             if let Some(pid) = state.running_proxies.lock().unwrap().remove(&id) {
                 adb::kill_pid(pid);
             }
@@ -297,16 +364,19 @@ fn call_tool(state: &AppState, name: &str, args: &Value) -> Result<Value, String
             if let Some(pid) = state.running_modems.lock().unwrap().remove(&id) {
                 adb::kill_pid(pid);
             }
-            let phone = phones::list_phones(&conn)?
-                .into_iter()
-                .find(|x| x.id == id)
-                .ok_or_else(|| "phone_not_found".to_string())?;
-            phones::stop_phone_process(&phone, &conn, &mut running)?;
+            let phone = {
+                let conn = state.db.lock().unwrap();
+                phones::list_phones(&conn)?
+                    .into_iter()
+                    .find(|x| x.id == id)
+                    .ok_or_else(|| "phone_not_found".to_string())?
+            };
+            phones::stop_phone_process(&phone, &state.db, &state.running_phones)?;
             Ok(json!({ "ok": true, "id": id, "state": "stopped" }))
         }
         "screenshot_phone" => {
             let id = id_arg("id")?;
-            let serial = resolve_phone_serial_sync(state, &id)?;
+            let serial = resolve_phone_serial_lockfree(state, &id)?;
             let b64 = adb::adb_screenshot_base64(&serial)?;
             Ok(json!({ "png_base64": b64 }))
         }
@@ -314,7 +384,7 @@ fn call_tool(state: &AppState, name: &str, args: &Value) -> Result<Value, String
             let id = id_arg("id")?;
             let x = args.get("x").and_then(|v| v.as_i64()).ok_or("Thiếu x")? as i32;
             let y = args.get("y").and_then(|v| v.as_i64()).ok_or("Thiếu y")? as i32;
-            let serial = resolve_phone_serial_sync(state, &id)?;
+            let serial = resolve_phone_serial_lockfree(state, &id)?;
             adb::adb_tap(&serial, x, y)?;
             Ok(json!({ "ok": true }))
         }
@@ -325,36 +395,50 @@ fn call_tool(state: &AppState, name: &str, args: &Value) -> Result<Value, String
             let x2 = args.get("x2").and_then(|v| v.as_i64()).ok_or("Thiếu x2")? as i32;
             let y2 = args.get("y2").and_then(|v| v.as_i64()).ok_or("Thiếu y2")? as i32;
             let dur = args.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(300) as u32;
-            let serial = resolve_phone_serial_sync(state, &id)?;
+            let serial = resolve_phone_serial_lockfree(state, &id)?;
             adb::adb_swipe(&serial, x1, y1, x2, y2, dur)?;
             Ok(json!({ "ok": true }))
         }
         "adb_key" => {
             let id = id_arg("id")?;
             let key = id_arg("key")?;
-            let serial = resolve_phone_serial_sync(state, &id)?;
+            let serial = resolve_phone_serial_lockfree(state, &id)?;
             adb::adb_key(&serial, &key)?;
             Ok(json!({ "ok": true }))
         }
         "adb_text" => {
             let id = id_arg("id")?;
             let text = id_arg("text")?;
-            let serial = resolve_phone_serial_sync(state, &id)?;
+            let serial = resolve_phone_serial_lockfree(state, &id)?;
             adb::adb_text(&serial, &text)?;
             Ok(json!({ "ok": true }))
         }
         "adb_open_url" => {
             let id = id_arg("id")?;
             let url = id_arg("url")?;
-            let serial = resolve_phone_serial_sync(state, &id)?;
+            let serial = resolve_phone_serial_lockfree(state, &id)?;
             adb::adb_open_url(&serial, &url)?;
+            Ok(json!({ "ok": true }))
+        }
+        "adb_open_app" => {
+            let id = id_arg("id")?;
+            let pkg = id_arg("package")?;
+            let serial = resolve_phone_serial_lockfree(state, &id)?;
+            let out = adb::adb_open_app(&serial, &pkg)?;
+            Ok(json!({ "ok": true, "output": out }))
+        }
+        "adb_force_stop" => {
+            let id = id_arg("id")?;
+            let pkg = id_arg("package")?;
+            let serial = resolve_phone_serial_lockfree(state, &id)?;
+            adb::adb_force_stop(&serial, &pkg)?;
             Ok(json!({ "ok": true }))
         }
         "set_phone_gps" => {
             let id = id_arg("id")?;
             let lat = args.get("lat").and_then(|v| v.as_f64()).ok_or("Thiếu lat")?;
             let lon = args.get("lon").and_then(|v| v.as_f64()).ok_or("Thiếu lon")?;
-            let serial = {
+            let (rt, ser) = {
                 let conn = state.db.lock().unwrap();
                 let phone = phones::update_phone_meta(
                     &conn,
@@ -365,9 +449,9 @@ fn call_tool(state: &AppState, name: &str, args: &Value) -> Result<Value, String
                         ..Default::default()
                     },
                 )?;
-                adb::resolve_online_serial(&phone.runtime, &phone.adb_serial).ok()
+                (phone.runtime, phone.adb_serial)
             };
-            if let Some(s) = serial {
+            if let Ok(s) = adb::resolve_online_serial(&rt, &ser) {
                 let _ = adb::adb_set_gps(&s, lat, lon);
             }
             Ok(json!({ "ok": true, "lat": lat, "lon": lon }))
@@ -394,6 +478,21 @@ fn call_tool(state: &AppState, name: &str, args: &Value) -> Result<Value, String
             };
             let serial = phone_runtime::apply_identity_live(&state.data_root, &phone)?;
             Ok(json!({ "ok": true, "serial": serial }))
+        }
+        "rotate_phone_proxy" => {
+            let id = id_arg("id")?;
+            let idx = args.get("index").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let updated = {
+                let conn = state.db.lock().unwrap();
+                phones::rotate_phone_proxy(&conn, &id, idx)?
+            };
+            let lp = phone_runtime::apply_proxy_live(
+                &state.data_root,
+                &state.db,
+                &state.running_proxies,
+                &updated,
+            )?;
+            Ok(json!({ "ok": true, "active_proxy": updated.proxy, "local_singbox_port": lp }))
         }
         "list_profiles" => {
             let conn = state.db.lock().unwrap();
@@ -439,14 +538,73 @@ fn call_tool(state: &AppState, name: &str, args: &Value) -> Result<Value, String
             let info = profiles::get_profile_automation(&id, port, hidden)?;
             Ok(json!(info))
         }
+        "browser_navigate" => {
+            let id = id_arg("id")?;
+            let url = id_arg("url")?;
+            let port = state
+                .running_profile_cdp
+                .lock()
+                .unwrap()
+                .get(&id)
+                .copied()
+                .ok_or_else(|| "Hồ sơ trình duyệt chưa mở.".to_string())?;
+            let res = profiles::cdp_navigate(port, &url)?;
+            Ok(json!({ "ok": true, "result": res }))
+        }
+        "browser_evaluate" => {
+            let id = id_arg("id")?;
+            let expr = id_arg("expression")?;
+            let port = state
+                .running_profile_cdp
+                .lock()
+                .unwrap()
+                .get(&id)
+                .copied()
+                .ok_or_else(|| "Hồ sơ trình duyệt chưa mở.".to_string())?;
+            let res = profiles::cdp_evaluate(port, &expr)?;
+            Ok(json!({ "ok": true, "result": res }))
+        }
         "list_proxies" => {
             let conn = state.db.lock().unwrap();
             Ok(json!({ "proxies": proxies::list_proxies(&conn)? }))
         }
         "check_proxy" => {
             let id = id_arg("id")?;
-            let conn = state.db.lock().unwrap();
-            let res = proxies::check_proxy_tcp(&conn, &id)?;
+            let (proxy, pw) = {
+                let conn = state.db.lock().unwrap();
+                let px = proxies::list_proxies(&conn)?
+                    .into_iter()
+                    .find(|p| p.id == id)
+                    .ok_or_else(|| "Không tìm thấy proxy".to_string())?;
+                let pw = crate::credentials::read_proxy_secret(&id)
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        conn.query_row(
+                            "SELECT value FROM proxy_secrets WHERE account = ?1",
+                            [&id],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                    })
+                    .unwrap_or_default();
+                (px, pw)
+            };
+            let res = proxies::check_proxy_adhoc(
+                &id,
+                &proxy.protocol,
+                &proxy.host,
+                proxy.port,
+                &proxy.username,
+                &pw,
+            )?;
+            if res.ok {
+                let conn = state.db.lock().unwrap();
+                let _ = conn.execute(
+                    "UPDATE proxies SET exit_ip = ?1, country = ?2, timezone = ?3, lat = ?4, lon = ?5 WHERE id = ?6",
+                    rusqlite::params![res.exit_ip, res.country, res.timezone, res.lat, res.lon, id],
+                );
+            }
             Ok(json!(res))
         }
         "list_logs" => {
@@ -467,19 +625,69 @@ pub fn handle_mcp_request(state: &AppState, body: Value) -> Value {
     let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
 
     match method {
-        "initialize" => rpc_ok(
-            id,
-            json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": {
-                    "name": "androidhub",
-                    "version": "0.4.11"
-                }
-            }),
-        ),
+        "initialize" => {
+            let requested = params
+                .get("protocolVersion")
+                .and_then(|v| v.as_str())
+                .unwrap_or("2025-03-26");
+            let negotiated = match requested {
+                "2025-06-18" | "2025-03-26" | "2024-11-05" => requested,
+                _ => "2025-03-26",
+            };
+            rpc_ok(
+                id,
+                json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        "resources": { "subscribe": false, "listChanged": false },
+                        "prompts": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "androidhub",
+                        "version": "0.4.11"
+                    }
+                }),
+            )
+        }
         "notifications/initialized" | "ping" => rpc_ok(id, json!({})),
         "tools/list" => rpc_ok(id, json!({ "tools": mcp_tool_definitions() })),
+        "resources/list" => rpc_ok(
+            id,
+            json!({
+                "resources": [
+                    { "uri": "androidhub://status", "name": "System Status", "mimeType": "application/json" },
+                    { "uri": "androidhub://phones", "name": "Android Phones", "mimeType": "application/json" },
+                    { "uri": "androidhub://logs", "name": "Audit Logs", "mimeType": "application/json" }
+                ]
+            }),
+        ),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+            let conn = state.db.lock().unwrap();
+            let text = match uri {
+                "androidhub://status" => json!({
+                    "app": "Android Hub",
+                    "port": state.current_api_port(),
+                    "vm": qemu_runner::inspect_vm_environment()
+                })
+                .to_string(),
+                "androidhub://phones" => {
+                    json!(phones::list_phones(&conn).unwrap_or_default()).to_string()
+                }
+                "androidhub://logs" => {
+                    json!(db::list_logs(&conn, 50).unwrap_or_default()).to_string()
+                }
+                _ => return rpc_err(id, -32602, &format!("Unknown resource URI: {uri}")),
+            };
+            rpc_ok(
+                id,
+                json!({
+                    "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }]
+                }),
+            )
+        }
+        "prompts/list" => rpc_ok(id, json!({ "prompts": [] })),
         "tools/call" => {
             let tool_name = params
                 .get("name")

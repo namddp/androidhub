@@ -25,7 +25,8 @@ pub struct VmEnvironmentStatus {
     pub luks_overlay_ready: bool,
     pub luks_overlay_path: String,
     pub luks_cipher: String,
-    pub kernel_kit_ready: bool,
+    pub kernel_kit_source_present: bool,
+    pub qemu_redroid_bootable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,7 +131,7 @@ pub fn inspect_vm_environment() -> VmEnvironmentStatus {
             "C:\\".into()
         },
         qemu_ready: qemu.is_some(),
-        qemu_path: qemu.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+        qemu_path: qemu.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
         qemu_img_path: qemu_img
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default(),
@@ -143,7 +144,7 @@ pub fn inspect_vm_environment() -> VmEnvironmentStatus {
         initrd_ready: pack_dir.join("initrd.img").exists(),
         rootfs_ready: pack_dir.join("rootfs.img").exists(),
         iso_ready: iso.is_some(),
-        iso_path: iso.map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+        iso_path: iso.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
         scrcpy_ready: scrcpy.is_some(),
         scrcpy_path: scrcpy
             .map(|p| p.to_string_lossy().to_string())
@@ -156,7 +157,12 @@ pub fn inspect_vm_environment() -> VmEnvironmentStatus {
         } else {
             String::new()
         },
-        kernel_kit_ready: find_kernel_kit_dir().is_some(),
+        kernel_kit_source_present: find_kernel_kit_dir().is_some(),
+        qemu_redroid_bootable: qemu.is_some()
+            && ((pack_dir.join("bzImage").exists()
+                && pack_dir.join("initrd.img").exists()
+                && pack_dir.join("rootfs.img").exists())
+                || iso.is_some()),
     }
 }
 
@@ -297,10 +303,9 @@ pub fn create_luks_overlay_image(
 pub fn spawn_luks_secret_pipe(passphrase: &str) -> Result<String, String> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-    use windows::Win32::Storage::FileSystem::{FlushFileBuffers, WriteFile, PIPE_ACCESS_OUTBOUND};
+    use windows::Win32::Storage::FileSystem::{FlushFileBuffers, WriteFile, PIPE_ACCESS_DUPLEX};
     use windows::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_TYPE_BYTE, PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
 
     let pipe_name = format!(r"\\.\pipe\ah-ovl-{}", uuid::Uuid::new_v4().simple());
@@ -308,7 +313,7 @@ pub fn spawn_luks_secret_pipe(passphrase: &str) -> Result<String, String> {
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(wide.as_ptr()),
-            PIPE_ACCESS_OUTBOUND,
+            PIPE_ACCESS_DUPLEX,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
             1,
             512,
@@ -326,16 +331,48 @@ pub fn spawn_luks_secret_pipe(passphrase: &str) -> Result<String, String> {
     std::thread::spawn(move || {
         let h = HANDLE(raw_handle as *mut core::ffi::c_void);
         unsafe {
+            // ConnectNamedPipe returns Ok or ERROR_PIPE_CONNECTED if client opened before wait
             let _ = ConnectNamedPipe(h, None);
             let mut written = 0u32;
             let _ = WriteFile(h, Some(&secret_bytes), Some(&mut written), None);
+            // FlushFileBuffers blocks until QEMU finishes reading all bytes, then CloseHandle signals clean EOF
             let _ = FlushFileBuffers(h);
-            let _ = DisconnectNamedPipe(h);
             let _ = CloseHandle(h);
         }
     });
 
     Ok(pipe_name)
+}
+
+/// Real execution test: unlocks the LUKS AES-256-XTS image over our Windows Named Pipe using QEMU's own driver.
+pub fn verify_luks_named_pipe_unlock(conn: &Connection) -> Result<String, String> {
+    let status = inspect_vm_environment();
+    if status.qemu_img_path.is_empty() {
+        return Err("Chưa có qemu-img.exe".into());
+    }
+    let path = default_luks_overlay_path();
+    if !path.exists() {
+        return Err("Chưa tạo overlay-ah-mask.img".into());
+    }
+    let pass = get_or_create_luks_passphrase(conn)?;
+    let pipe = spawn_luks_secret_pipe(&pass)?;
+    let img_opts = format!(
+        "driver=luks,file.filename={},key-secret=ovlsec",
+        path.to_string_lossy().replace(',', ",,")
+    );
+    let mut cmd = adb::hidden_command(&PathBuf::from(&status.qemu_img_path));
+    cmd.args([
+        "info",
+        "--object",
+        &format!("secret,id=ovlsec,file={pipe}"),
+        "--image-opts",
+        &img_opts,
+    ]);
+    let out = adb::run_command_with_timeout(&mut cmd, 15)?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 #[cfg(not(windows))]
@@ -480,10 +517,10 @@ pub fn build_qemu_launch_args_with_luks(
     luks_overlay: Option<&Path>,
     luks_pipe: Option<&str>,
 ) -> Vec<String> {
-    let (w, h, mfg, model, family) = match preset {
-        "poco-f6" => (1220, 2712, "Xiaomi", "24069PC21G", "peridot"),
-        "lab-d" => (1080, 2400, "samsung", "SM-S918B", "GalaxyS23Ultra"),
-        _ => (1080, 2400, "samsung", "SM-A526B", "GalaxyA52"),
+    let (w, h, dpi, mfg, model, family) = match preset {
+        "poco-f6" => (1220, 2712, 480, "Xiaomi", "24069PC21G", "peridot"),
+        "lab-d" => (1080, 2400, 420, "samsung", "SM-S918B", "GalaxyS23Ultra"),
+        _ => (1080, 2400, 420, "samsung", "SM-A526B", "GalaxyA52"),
     };
 
     let kernel = pack_dir.join("bzImage").to_string_lossy().to_string();
@@ -502,9 +539,11 @@ pub fn build_qemu_launch_args_with_luks(
         "-initrd".into(), initrd,
         "-append".into(),
         format!(
-            "console=ttyS0 androidboot.hardware=qcom androidboot.serialno={serial} androidboot.redroid_width={w} androidboot.redroid_height={h} androidhub.boot_offset_sec={uptime_offset_secs} androidhub.mask_x86=1"
+            "console=ttyS0 androidboot.hardware=redroid androidboot.serialno={serial} androidboot.redroid_gpu_mode=host androidboot.redroid_width={w} androidboot.redroid_height={h} androidboot.redroid_dpi={dpi} androidboot.redroid_fps=60 androidboot.redroid_net_ndns=1 androidboot.use_redroid_omx=0 androidboot.veritymode=disabled androidhub.boot_offset_sec={uptime_offset_secs} androidhub.mask_x86=1"
         ),
-        "-drive".into(), format!("file={rootfs},if=virtio,format=raw,readonly=on"),
+        "-device".into(), "virtio-scsi-pci,id=scsi0".into(),
+        "-drive".into(), format!("file={rootfs},if=none,id=sys0,format=raw,readonly=on"),
+        "-device".into(), "scsi-hd,drive=sys0,bus=scsi0.0,vendor=SAMSUNG,product=KLUG8UHDB-B0E1".into(),
         "-drive".into(), format!("file={data_qcow},if=virtio,format=qcow2"),
     ];
 
@@ -524,6 +563,7 @@ pub fn build_qemu_launch_args_with_luks(
         "-vga".into(), "none".into(),
         "-device".into(), format!("virtio-gpu-gl-pci,xres={w},yres={h}"),
         "-display".into(), "sdl,gl=on".into(),
+        "-smbios".into(), format!("type=0,vendor={mfg},version=1.0"),
         "-smbios".into(), format!("type=1,manufacturer={mfg},product={model},version=1.0,family={family}"),
         "-chardev".into(), format!("socket,id=mdm,host=127.0.0.1,port={modem_port},server=off,reconnect-ms=1000"),
         "-device".into(), "virtserialport,chardev=mdm,name=ah.modem".into(),

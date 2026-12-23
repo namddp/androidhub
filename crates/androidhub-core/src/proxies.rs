@@ -379,12 +379,16 @@ pub fn check_proxy_tcp(conn: &Connection, id: &str) -> Result<ProxyCheckResult, 
     )?;
 
     if res.ok {
-        let _ = conn.execute(
-            "UPDATE proxies SET exit_ip = ?1, country = ?2, timezone = ?3, lat = ?4, lon = ?5 WHERE id = ?6",
-            params![res.exit_ip, res.country, res.timezone, res.lat, res.lon, id],
-        );
+        update_proxy_check_result(conn, id, &res);
     }
     Ok(res)
+}
+
+pub fn update_proxy_check_result(conn: &Connection, id: &str, res: &ProxyCheckResult) {
+    let _ = conn.execute(
+        "UPDATE proxies SET exit_ip = ?1, country = ?2, timezone = ?3, lat = ?4, lon = ?5 WHERE id = ?6",
+        params![res.exit_ip, res.country, res.timezone, res.lat, res.lon, id],
+    );
 }
 
 pub fn build_singbox_config(

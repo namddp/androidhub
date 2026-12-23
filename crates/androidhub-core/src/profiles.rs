@@ -1,7 +1,9 @@
 use crate::{adb, phone_runtime};
+use base64::Engine;
+use rand::Rng;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -29,6 +31,7 @@ pub struct ProfileAutomationInfo {
     pub cdp_port: u16,
     pub http_endpoint: String,
     pub ws_endpoint: String,
+    pub page_ws_endpoint: String,
     pub browser: String,
     pub window_hidden: bool,
 }
@@ -141,6 +144,9 @@ pub fn start_profile_process(
     running_map: &mut HashMap<String, u32>,
     running_cdp: &mut HashMap<String, u16>,
 ) -> Result<u16, String> {
+    if let Some(existing_port) = running_cdp.get(&profile.id).copied() {
+        return Ok(existing_port);
+    }
     let browser = find_browser_exe()
         .ok_or_else(|| "Không tìm thấy Chrome hoặc Edge trên máy.".to_string())?;
     let user_data = data_root.join("profiles").join(&profile.id);
@@ -181,40 +187,45 @@ pub fn stop_profile_process(
     set_profile_state(conn, id, "stopped")
 }
 
+fn cdp_http_get_json(cdp_port: u16, path: &str) -> Option<Value> {
+    let addr = format!("127.0.0.1:{cdp_port}").parse().ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{cdp_port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = String::new();
+    let _ = stream.read_to_string(&mut buf);
+    let (_, body) = buf.split_once("\r\n\r\n")?;
+    serde_json::from_str::<Value>(body.trim()).ok()
+}
+
 pub fn get_profile_automation(
     profile_id: &str,
     cdp_port: u16,
     window_hidden: bool,
 ) -> Result<ProfileAutomationInfo, String> {
-    let addr = format!("127.0.0.1:{cdp_port}");
     let mut ws_endpoint = String::new();
+    let mut page_ws_endpoint = String::new();
     let mut browser = String::new();
 
-    for _ in 0..5 {
-        if let Ok(mut stream) = TcpStream::connect_timeout(
-            &addr.parse().map_err(|_| "Port CDP không hợp lệ".to_string())?,
-            Duration::from_millis(800),
-        ) {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let req = format!(
-                "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{cdp_port}\r\nConnection: close\r\n\r\n"
-            );
-            if stream.write_all(req.as_bytes()).is_ok() {
-                let mut buf = String::new();
-                let _ = stream.read_to_string(&mut buf);
-                if let Some((_, body)) = buf.split_once("\r\n\r\n") {
-                    if let Ok(v) = serde_json::from_str::<Value>(body.trim()) {
-                        ws_endpoint = v["webSocketDebuggerUrl"]
-                            .as_str()
-                            .unwrap_or("")
-                            .to_string();
-                        browser = v["Browser"].as_str().unwrap_or("Chromium").to_string();
-                        if !ws_endpoint.is_empty() {
-                            break;
-                        }
-                    }
-                }
+    for _ in 0..6 {
+        if let Some(v) = cdp_http_get_json(cdp_port, "/json/version") {
+            ws_endpoint = v["webSocketDebuggerUrl"].as_str().unwrap_or("").to_string();
+            browser = v["Browser"].as_str().unwrap_or("Chromium").to_string();
+        }
+        if let Some(Value::Array(targets)) = cdp_http_get_json(cdp_port, "/json/list") {
+            if let Some(page) = targets
+                .iter()
+                .find(|t| t["type"].as_str() == Some("page") && t["webSocketDebuggerUrl"].is_string())
+            {
+                page_ws_endpoint = page["webSocketDebuggerUrl"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
             }
+        }
+        if !ws_endpoint.is_empty() {
+            break;
         }
         std::thread::sleep(Duration::from_millis(350));
     }
@@ -225,9 +236,242 @@ pub fn get_profile_automation(
         cdp_port,
         http_endpoint: format!("http://127.0.0.1:{cdp_port}"),
         ws_endpoint,
+        page_ws_endpoint,
         browser,
         window_hidden,
     })
+}
+
+fn ws_send_text_frame(stream: &mut TcpStream, payload: &[u8]) -> Result<(), String> {
+    let mut rng = rand::rng();
+    let mask: [u8; 4] = rng.random();
+    let mut frame = Vec::with_capacity(payload.len() + 14);
+    frame.push(0x81); // FIN + text opcode
+    let len = payload.len();
+    if len < 126 {
+        frame.push(0x80 | (len as u8));
+    } else if len <= 65535 {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(&mask);
+    for (i, b) in payload.iter().enumerate() {
+        frame.push(b ^ mask[i % 4]);
+    }
+    stream
+        .write_all(&frame)
+        .map_err(|e| format!("Lỗi gửi WebSocket CDP: {e}"))
+}
+
+fn ws_read_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), String> {
+    let mut head = [0u8; 2];
+    stream
+        .read_exact(&mut head)
+        .map_err(|e| format!("Lỗi đọc WebSocket header: {e}"))?;
+    let opcode = head[0] & 0x0F;
+    let masked = (head[1] & 0x80) != 0;
+    let mut len = (head[1] & 0x7F) as usize;
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        stream.read_exact(&mut ext).map_err(|e| e.to_string())?;
+        len = u16::from_be_bytes(ext) as usize;
+    } else if len == 127 {
+        let mut ext = [0u8; 8];
+        stream.read_exact(&mut ext).map_err(|e| e.to_string())?;
+        len = u64::from_be_bytes(ext) as usize;
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        stream.read_exact(&mut mask).map_err(|e| e.to_string())?;
+    }
+    let mut data = vec![0u8; len];
+    stream.read_exact(&mut data).map_err(|e| e.to_string())?;
+    if masked {
+        for (i, b) in data.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+    }
+    Ok((opcode, data))
+}
+
+/// Real RFC 6455 CDP WebSocket RPC call against a running Chromium instance.
+pub fn cdp_ws_command(cdp_port: u16, ws_path: &str, method: &str, params: Value) -> Result<Value, String> {
+    let addr = format!("127.0.0.1:{cdp_port}")
+        .parse()
+        .map_err(|_| "Port CDP không hợp lệ".to_string())?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+        .map_err(|e| format!("Không kết nối được CDP :{cdp_port}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
+
+    let mut rng = rand::rng();
+    let key_bytes: [u8; 16] = rng.random();
+    let ws_key = base64::engine::general_purpose::STANDARD.encode(key_bytes);
+
+    let handshake = format!(
+        "GET {ws_path} HTTP/1.1\r\n\
+         Host: 127.0.0.1:{cdp_port}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: {ws_key}\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream
+        .write_all(handshake.as_bytes())
+        .map_err(|e| format!("CDP handshake lỗi: {e}"))?;
+
+    // Read HTTP response headers byte-by-byte until \r\n\r\n
+    let mut hdr = Vec::with_capacity(512);
+    let mut byte = [0u8; 1];
+    while hdr.len() < 4096 {
+        stream.read_exact(&mut byte).map_err(|e| format!("CDP upgrade đọc lỗi: {e}"))?;
+        hdr.push(byte[0]);
+        if hdr.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let hdr_str = String::from_utf8_lossy(&hdr);
+    if !hdr_str.contains("101") {
+        return Err(format!("CDP WebSocket bị từ chối: {}", hdr_str.lines().next().unwrap_or("")));
+    }
+
+    let req_id = 101u64;
+    let msg = json!({ "id": req_id, "method": method, "params": params }).to_string();
+    ws_send_text_frame(&mut stream, msg.as_bytes())?;
+
+    for _ in 0..32 {
+        let (opcode, data) = ws_read_frame(&mut stream)?;
+        if opcode == 0x08 {
+            return Err("CDP WebSocket đã đóng kết nối".into());
+        }
+        if opcode == 0x09 {
+            // Ping -> Pong
+            let _ = stream.write_all(&[0x8A, 0x80, 0, 0, 0, 0]);
+            continue;
+        }
+        if opcode == 0x01 || opcode == 0x00 {
+            if let Ok(v) = serde_json::from_slice::<Value>(&data) {
+                if v.get("id").and_then(|x| x.as_u64()) == Some(req_id) {
+                    if let Some(err) = v.get("error") {
+                        return Err(format!("CDP lỗi: {err}"));
+                    }
+                    return Ok(v.get("result").cloned().unwrap_or_else(|| json!({})));
+                }
+            }
+        }
+    }
+    Err("Không nhận được phản hồi CDP phù hợp".into())
+}
+
+fn ws_path_from_url(ws_url: &str) -> Result<String, String> {
+    let rest = ws_url
+        .strip_prefix("ws://")
+        .or_else(|| ws_url.strip_prefix("wss://"))
+        .ok_or_else(|| "URL WebSocket CDP không hợp lệ".to_string())?;
+    let idx = rest.find('/').ok_or_else(|| "Thiếu path WebSocket CDP".to_string())?;
+    Ok(rest[idx..].to_string())
+}
+
+fn active_page_ws_path(cdp_port: u16) -> Result<String, String> {
+    let info = get_profile_automation("page", cdp_port, false)?;
+    if !info.page_ws_endpoint.is_empty() {
+        return ws_path_from_url(&info.page_ws_endpoint);
+    }
+    if !info.ws_endpoint.is_empty() {
+        return ws_path_from_url(&info.ws_endpoint);
+    }
+    Err("Không tìm thấy tab trình duyệt đang mở trên CDP.".into())
+}
+
+fn browser_ws_path(cdp_port: u16) -> Result<String, String> {
+    let info = get_profile_automation("browser", cdp_port, false)?;
+    if !info.ws_endpoint.is_empty() {
+        return ws_path_from_url(&info.ws_endpoint);
+    }
+    Err("Không tìm thấy browser WebSocket CDP.".into())
+}
+
+pub fn cdp_navigate(cdp_port: u16, url: &str) -> Result<Value, String> {
+    let path = active_page_ws_path(cdp_port)?;
+    cdp_ws_command(cdp_port, &path, "Page.navigate", json!({ "url": url }))
+}
+
+pub fn cdp_evaluate(cdp_port: u16, expression: &str) -> Result<Value, String> {
+    let path = active_page_ws_path(cdp_port)?;
+    cdp_ws_command(
+        cdp_port,
+        &path,
+        "Runtime.evaluate",
+        json!({ "expression": expression, "returnByValue": true, "awaitPromise": true }),
+    )
+}
+
+pub fn cdp_click(cdp_port: u16, x: f64, y: f64) -> Result<Value, String> {
+    let path = active_page_ws_path(cdp_port)?;
+    let _ = cdp_ws_command(
+        cdp_port,
+        &path,
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+    )?;
+    cdp_ws_command(
+        cdp_port,
+        &path,
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+    )
+}
+
+pub fn cdp_type(cdp_port: u16, text: &str) -> Result<Value, String> {
+    let path = active_page_ws_path(cdp_port)?;
+    cdp_ws_command(cdp_port, &path, "Input.insertText", json!({ "text": text }))
+}
+
+pub fn cdp_get_cookies(cdp_port: u16) -> Result<Vec<Value>, String> {
+    let path = browser_ws_path(cdp_port)?;
+    let res = cdp_ws_command(cdp_port, &path, "Storage.getCookies", json!({}))?;
+    Ok(res
+        .get("cookies")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default())
+}
+
+pub fn cdp_set_cookies(cdp_port: u16, cookies: Vec<Value>) -> Result<usize, String> {
+    let path = browser_ws_path(cdp_port)?;
+    let count = cookies.len();
+    let _ = cdp_ws_command(cdp_port, &path, "Storage.setCookies", json!({ "cookies": cookies }))?;
+    Ok(count)
+}
+
+/// Transfers cookies safely: uses live CDP `Storage.getCookies/setCookies` when both profiles are running
+/// (bypassing App-Bound Encryption & SQLite locks), or copies offline files when both are stopped.
+pub fn copy_profile_cookies_smart(
+    data_root: &Path,
+    src_id: &str,
+    dst_id: &str,
+    src_cdp: Option<u16>,
+    dst_cdp: Option<u16>,
+) -> Result<(String, usize), String> {
+    if src_id == dst_id {
+        return Err("Hồ sơ nguồn và đích không thể trùng nhau.".into());
+    }
+    if let (Some(sp), Some(dp)) = (src_cdp, dst_cdp) {
+        let cookies = cdp_get_cookies(sp)?;
+        let n = cdp_set_cookies(dp, cookies)?;
+        return Ok(("cdp-live".into(), n));
+    }
+    if src_cdp.is_some() || dst_cdp.is_some() {
+        return Err(
+            "Hãy mở CẢ 2 hồ sơ (để chép Cookie sống qua CDP không bị mã hóa/khóa file) hoặc dừng cả 2 hồ sơ trước khi chép file offline."
+                .into(),
+        );
+    }
+    let n = copy_profile_cookies(data_root, src_id, dst_id)?;
+    Ok(("offline-files".into(), n))
 }
 
 pub fn copy_profile_cookies(

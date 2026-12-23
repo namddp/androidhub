@@ -1,9 +1,10 @@
-use crate::{adb, phones, proxies, qemu_runner};
+use crate::{adb, db, phones, proxies, qemu_runner};
 use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub fn pick_free_port(start: u16) -> u16 {
@@ -33,13 +34,17 @@ pub fn parse_proxy_url(raw: &str) -> Option<(String, String, u16)> {
     Some((proto, host.to_string(), port))
 }
 
+/// Resolves credentials from DB first, then spawns sing-box WITHOUT holding the DB lock.
 pub fn start_singbox_for_phone(
-    data_root: &PathBuf,
-    conn: &Connection,
+    data_root: &Path,
+    db: &Arc<Mutex<Connection>>,
     phone: &phones::PhoneProfile,
-    running_proxies: &mut HashMap<String, u32>,
+    running_proxies: &Arc<Mutex<HashMap<String, u32>>>,
 ) -> Result<Option<u16>, String> {
     if phone.proxy.trim().is_empty() {
+        if let Some(old_pid) = running_proxies.lock().unwrap().remove(&phone.id) {
+            adb::kill_pid(old_pid);
+        }
         return Ok(None);
     }
     let vm_env = qemu_runner::inspect_vm_environment();
@@ -50,21 +55,29 @@ pub fn start_singbox_for_phone(
         return Ok(None);
     };
 
-    let (username, password) = proxies::list_proxies(conn)
-        .unwrap_or_default()
-        .into_iter()
-        .find(|px| px.host == host && px.port == port)
-        .map(|px| {
-            let pw: String = conn
-                .query_row(
-                    "SELECT value FROM proxy_secrets WHERE account = ?1",
-                    [&px.id],
-                    |r| r.get(0),
-                )
-                .unwrap_or_default();
-            (px.username, pw)
-        })
-        .unwrap_or_default();
+    let (username, password) = {
+        let conn = db.lock().unwrap();
+        proxies::list_proxies(&conn)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|px| px.host == host && px.port == port)
+            .map(|px| {
+                let pw: String = crate::credentials::read_proxy_secret(&px.id)
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        conn.query_row(
+                            "SELECT value FROM proxy_secrets WHERE account = ?1",
+                            [&px.id],
+                            |r| r.get(0),
+                        )
+                        .ok()
+                    })
+                    .unwrap_or_default();
+                (px.username, pw)
+            })
+            .unwrap_or_default()
+    };
 
     let local_port = pick_free_port(28100);
     let cfg_path = data_root
@@ -73,7 +86,7 @@ pub fn start_singbox_for_phone(
         .join("sing-box.json");
     proxies::build_singbox_config(&cfg_path, local_port, &proto, &host, port, &username, &password)?;
 
-    if let Some(old_pid) = running_proxies.remove(&phone.id) {
+    if let Some(old_pid) = running_proxies.lock().unwrap().remove(&phone.id) {
         adb::kill_pid(old_pid);
     }
     let sb_exe = PathBuf::from(vm_env.singbox_path);
@@ -81,8 +94,36 @@ pub fn start_singbox_for_phone(
         .args(["run", "-c", &cfg_path.to_string_lossy()])
         .spawn()
         .map_err(|e| format!("Không chạy được sing-box: {e}"))?;
-    running_proxies.insert(phone.id.clone(), child.id());
+    running_proxies.lock().unwrap().insert(phone.id.clone(), child.id());
     Ok(Some(local_port))
+}
+
+/// Restarts sing-box for a phone and updates global http_proxy on the running Android device.
+pub fn apply_proxy_live(
+    data_root: &Path,
+    db: &Arc<Mutex<Connection>>,
+    running_proxies: &Arc<Mutex<HashMap<String, u32>>>,
+    phone: &phones::PhoneProfile,
+) -> Result<Option<u16>, String> {
+    let local_port = start_singbox_for_phone(data_root, db, phone, running_proxies)?;
+    if let Ok(serial) = adb::resolve_online_serial(&phone.runtime, &phone.adb_serial) {
+        if let Some(p) = local_port {
+            let _ = adb::adb_shell(
+                &serial,
+                &["settings", "put", "global", "http_proxy", &format!("127.0.0.1:{p}")],
+            );
+        } else if !phone.proxy.trim().is_empty() {
+            let clean = phone
+                .proxy
+                .trim()
+                .trim_start_matches("http://")
+                .trim_start_matches("socks5://");
+            let _ = adb::adb_shell(&serial, &["settings", "put", "global", "http_proxy", clean]);
+        } else {
+            let _ = adb::adb_shell(&serial, &["settings", "put", "global", "http_proxy", ":0"]);
+        }
+    }
+    Ok(local_port)
 }
 
 pub fn launch_scrcpy_window(serial: &str, title: &str) -> Result<u32, String> {
@@ -111,6 +152,21 @@ pub fn launch_scrcpy_window(serial: &str, title: &str) -> Result<u32, String> {
         .spawn()
         .map_err(|e| format!("Không mở được cửa sổ scrcpy: {e}"))?;
     Ok(child.id())
+}
+
+/// Replaces any existing scrcpy viewer for `phone_id` to prevent orphaned duplicate windows.
+pub fn launch_scrcpy_for_phone(
+    running_viewers: &Arc<Mutex<HashMap<String, u32>>>,
+    phone_id: &str,
+    serial: &str,
+    title: &str,
+) -> Result<u32, String> {
+    if let Some(old_pid) = running_viewers.lock().unwrap().remove(phone_id) {
+        adb::kill_pid(old_pid);
+    }
+    let pid = launch_scrcpy_window(serial, title)?;
+    running_viewers.lock().unwrap().insert(phone_id.to_string(), pid);
+    Ok(pid)
 }
 
 struct PresetProps {
@@ -263,24 +319,24 @@ pub fn patch_icc_profile_xml(xml: &str, imsi: &str, iccid: &str, mnc_len: usize)
     out
 }
 
-pub fn sync_avd_modem_operator(phone: &phones::PhoneProfile) {
-    if phone.runtime != "avd" || phone.adb_serial.trim().is_empty() {
-        return;
+/// Builds a per-phone patched `iccprofile.xml` (for `emulator.exe -icc-profile`) and updates AVD `numeric_operator.xml`.
+pub fn prepare_avd_icc_profile(
+    data_root: &Path,
+    sdk_root: Option<&Path>,
+    phone: &phones::PhoneProfile,
+) -> Option<PathBuf> {
+    if phone.runtime != "avd" {
+        return None;
     }
-    let Ok(user_profile) = std::env::var("USERPROFILE") else {
-        return;
-    };
-    let modem_root = PathBuf::from(user_profile)
-        .join(".android")
-        .join("avd")
-        .join(format!("{}.avd", phone.adb_serial))
-        .join("modem_simulator");
 
     let sim: Value = serde_json::from_str(&phone.sim_json).unwrap_or(Value::Null);
     let (def_mcc, def_mnc, _) = phones::country_sim_meta(&phone.country);
     let mcc = sim.get("mcc").and_then(|v| v.as_str()).unwrap_or(def_mcc);
     let mnc = sim.get("mnc").and_then(|v| v.as_str()).unwrap_or(def_mnc);
-    let op_name = sim.get("operator_name").and_then(|v| v.as_str()).unwrap_or(&phone.carrier);
+    let op_name = sim
+        .get("operator_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&phone.carrier);
     let imsi = sim
         .get("imsi")
         .and_then(|v| v.as_str())
@@ -292,48 +348,132 @@ pub fn sync_avd_modem_operator(phone: &phones::PhoneProfile) {
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("89{mcc}{mnc}000000000000000")[..20].to_string());
 
-    let num_xml = modem_root
-        .join("etc")
-        .join("modem_simulator")
-        .join("files")
-        .join("numeric_operator.xml");
-    if num_xml.exists() {
-        let short_tag: String = op_name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-        let content = format!(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+    // Update AVD numeric_operator.xml (create parent dirs if first boot)
+    if let Ok(user_profile) = std::env::var("USERPROFILE") {
+        if !phone.adb_serial.trim().is_empty() {
+            let modem_files_dir = PathBuf::from(&user_profile)
+                .join(".android")
+                .join("avd")
+                .join(format!("{}.avd", phone.adb_serial))
+                .join("modem_simulator")
+                .join("etc")
+                .join("modem_simulator")
+                .join("files");
+            let _ = std::fs::create_dir_all(&modem_files_dir);
+            let num_xml = modem_files_dir.join("numeric_operator.xml");
+            let short_tag: String = op_name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect();
+            let content = format!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
 <resources xmlns:xliff=\"urn:oasis:names:tc:xliff:document:1.2\">\n\
     <add-resource name=\"numeric_to_operator\" type=\"array\"/>\n\
     <string-array name=\"numeric_to_operator\">\n\
         <item numeric=\"310260\">{op_name}={short_tag}</item>\n\
+        <item numeric=\"311740\">{op_name}={short_tag}</item>\n\
         <item numeric=\"{mcc}{mnc}\">{op_name}={short_tag}</item>\n\
     </string-array>\n\
 </resources>\n"
-        );
-        let _ = std::fs::write(num_xml, content);
+            );
+            let _ = std::fs::write(&num_xml, content);
+        }
     }
 
-    let icc_xml = modem_root.join("iccprofile_for_sim0.xml");
-    if let Ok(raw) = std::fs::read_to_string(&icc_xml) {
-        let patched = patch_icc_profile_xml(&raw, &imsi, &iccid, mnc.len());
-        let _ = std::fs::write(&icc_xml, patched);
+    // Locate template iccprofile_for_sim0.xml from SDK system-image or AVD dir
+    let mut template_candidates = Vec::new();
+    if let Some(sdk) = sdk_root {
+        let sys_sub = if phone.platform == "android-37.0" {
+            r"system-images\android-37.0\google_apis_playstore\x86_64\data\misc\modem_simulator\iccprofile_for_sim0.xml"
+        } else {
+            r"system-images\android-35\google_apis\x86_64\data\misc\modem_simulator\iccprofile_for_sim0.xml"
+        };
+        template_candidates.push(sdk.join(sys_sub));
     }
+    if let Ok(user_profile) = std::env::var("USERPROFILE") {
+        if !phone.adb_serial.trim().is_empty() {
+            template_candidates.push(
+                PathBuf::from(user_profile)
+                    .join(".android")
+                    .join("avd")
+                    .join(format!("{}.avd", phone.adb_serial))
+                    .join("modem_simulator")
+                    .join("iccprofile_for_sim0.xml"),
+            );
+        }
+    }
+
+    let raw_xml = template_candidates
+        .into_iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())?;
+    let patched = patch_icc_profile_xml(&raw_xml, &imsi, &iccid, mnc.len());
+
+    let phone_dir = data_root.join("phones").join(&phone.id);
+    let _ = std::fs::create_dir_all(&phone_dir);
+    let out_icc = phone_dir.join("iccprofile.xml");
+    std::fs::write(&out_icc, &patched).ok()?;
+
+    // Also mirror to AVD modem_simulator/iccprofile_for_sim0.xml for consistency
+    if let Ok(user_profile) = std::env::var("USERPROFILE") {
+        if !phone.adb_serial.trim().is_empty() {
+            let avd_icc = PathBuf::from(user_profile)
+                .join(".android")
+                .join("avd")
+                .join(format!("{}.avd", phone.adb_serial))
+                .join("modem_simulator")
+                .join("iccprofile_for_sim0.xml");
+            if avd_icc.exists() {
+                let _ = std::fs::write(&avd_icc, &patched);
+            }
+        }
+    }
+
+    Some(out_icc)
 }
 
-fn apply_identity_with_resetprop(data_root: &PathBuf, serial: &str, phone: &phones::PhoneProfile) -> bool {
-    let Ok(adb_bin) = adb::find_adb() else {
-        return false;
-    };
-    let _ = adb::hidden_command(&adb_bin).args(["-s", serial, "root"]).output();
-    std::thread::sleep(std::time::Duration::from_millis(800));
+pub fn sync_avd_modem_operator(data_root: &Path, phone: &phones::PhoneProfile) {
+    let sdk = adb::find_android_sdk();
+    let _ = prepare_avd_icc_profile(data_root, sdk.as_deref(), phone);
+}
+
+fn apply_identity_with_resetprop(
+    data_root: &Path,
+    serial: &str,
+    phone: &phones::PhoneProfile,
+) -> Result<bool, String> {
+    let adb_bin = adb::find_adb()?;
+    let mut root_cmd = adb::hidden_command(&adb_bin);
+    root_cmd.args(["-s", serial, "root"]);
+    let _ = adb::run_command_with_timeout(&mut root_cmd, 10);
+    std::thread::sleep(std::time::Duration::from_millis(900));
+
+    if !adb::adb_is_root(serial) {
+        return Err(
+            "Thiết bị không hỗ trợ adb root (image Google Play Store là user build không cho root), không thể áp dụng resetprop."
+                .to_string(),
+        );
+    }
 
     let resetprop_local = PathBuf::from(r"F:\AndroidHubData\bin\resetprop");
     if !resetprop_local.exists() {
-        return false;
+        return Err("Không tìm thấy binary resetprop tại F:\\AndroidHubData\\bin\\resetprop".into());
     }
 
-    let _ = adb::hidden_command(&adb_bin)
-        .args(["-s", serial, "push", &resetprop_local.to_string_lossy(), "/data/local/tmp/resetprop"])
-        .output();
+    let mut push_rp = adb::hidden_command(&adb_bin);
+    push_rp.args([
+        "-s",
+        serial,
+        "push",
+        &resetprop_local.to_string_lossy(),
+        "/data/local/tmp/resetprop",
+    ]);
+    let rp_out = adb::run_command_with_timeout(&mut push_rp, 15)?;
+    if !rp_out.status.success() {
+        return Err(format!(
+            "Không đẩy được resetprop vào máy: {}",
+            String::from_utf8_lossy(&rp_out.stderr).trim()
+        ));
+    }
 
     let p = get_preset_props(&phone.preset);
     let mut lines = Vec::new();
@@ -341,7 +481,17 @@ fn apply_identity_with_resetprop(data_root: &PathBuf, serial: &str, phone: &phon
     lines.push("RP=/data/local/tmp/resetprop".to_string());
     lines.push("chmod 755 $RP".to_string());
 
-    let partitions = ["", ".system", ".vendor", ".odm", ".product", ".system_ext", ".bootimage", ".system_dlkm", ".vendor_dlkm"];
+    let partitions = [
+        "",
+        ".system",
+        ".vendor",
+        ".odm",
+        ".product",
+        ".system_ext",
+        ".bootimage",
+        ".system_dlkm",
+        ".vendor_dlkm",
+    ];
     for part in partitions {
         lines.push(format!("$RP ro.product{part}.manufacturer '{}'", p.mfg));
         lines.push(format!("$RP ro.product{part}.brand '{}'", p.brand));
@@ -364,7 +514,7 @@ fn apply_identity_with_resetprop(data_root: &PathBuf, serial: &str, phone: &phon
         lines.push(format!("$RP {fp} '{}'", p.fingerprint));
     }
 
-    // Keep ro.hardware.egl=emulation & gralloc/vulkan=ranchu so RenderThread stays 100% stable
+    // Keep ro.hardware.egl=emulation & gralloc/vulkan=ranchu so RenderThread stays 100% stable on AVD
     let static_kv = [
         ("ro.product.board", p.board),
         ("ro.board.platform", p.platform),
@@ -397,15 +547,23 @@ fn apply_identity_with_resetprop(data_root: &PathBuf, serial: &str, phone: &phon
 
     let sim: Value = serde_json::from_str(&phone.sim_json).unwrap_or(Value::Null);
     let (def_mcc, def_mnc, _) = phones::country_sim_meta(&phone.country);
-    let sim_op = sim.get("operator_name").and_then(|v| v.as_str()).unwrap_or(&phone.carrier);
+    let sim_op = sim
+        .get("operator_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&phone.carrier);
     let mcc = sim.get("mcc").and_then(|v| v.as_str()).unwrap_or(def_mcc);
     let mnc = sim.get("mnc").and_then(|v| v.as_str()).unwrap_or(def_mnc);
     let iso = phone.country.to_lowercase();
-    let dev_serial = sim.get("serial").and_then(|v| v.as_str()).unwrap_or("AH7788991122");
-    let msisdn = sim.get("msisdn").and_then(|v| v.as_str()).unwrap_or("819080566607");
+    let dev_serial = sim
+        .get("serial")
+        .and_then(|v| v.as_str())
+        .unwrap_or("AH7788991122");
+    let msisdn = sim
+        .get("msisdn")
+        .and_then(|v| v.as_str())
+        .unwrap_or("819080566607");
     let digits_only: String = msisdn.chars().filter(|c| c.is_ascii_digit()).collect();
 
-    // Remove remaining emulator / AVD identification traces (safe for GPU/RenderThread)
     lines.push("$RP --delete ro.boot.qemu.avd_name 2>/dev/null || true".to_string());
     lines.push("$RP --delete ro.kernel.qemu.avd_name 2>/dev/null || true".to_string());
     lines.push("$RP --delete ro.boot.qemu.gltransport.name 2>/dev/null || true".to_string());
@@ -427,7 +585,7 @@ fn apply_identity_with_resetprop(data_root: &PathBuf, serial: &str, phone: &phon
         lines.push("$RP ro.enable.native.bridge.exec '1'".to_string());
     }
 
-    // Fake 8-core ARMv8 /proc/cpuinfo matching Snapdragon preset
+    // Safe ARMv8.2 feature set matching libndk_translation capabilities (prevents SIGILL on HWCAPS probes)
     let cpu_part = match phone.preset.as_str() {
         "poco-f6" => "0xd80",
         "lab-d" => "0xd4e",
@@ -437,7 +595,10 @@ fn apply_identity_with_resetprop(data_root: &PathBuf, serial: &str, phone: &phon
     for core in 0..8 {
         lines.push(format!("processor\t: {core}"));
         lines.push("BogoMIPS\t: 38.40".to_string());
-        lines.push("Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 asimdfhm dit uscat ilrcpc flagm ssbs sb paca pacg dcpodp flagm2 frint i8mm bf16 dgh bti ecv afp".to_string());
+        lines.push(
+            "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp"
+                .to_string(),
+        );
         lines.push("CPU implementer\t: 0x41".to_string());
         lines.push("CPU architecture: 8".to_string());
         lines.push("CPU variant\t: 0x0".to_string());
@@ -450,58 +611,74 @@ fn apply_identity_with_resetprop(data_root: &PathBuf, serial: &str, phone: &phon
     lines.push("umount /proc/cpuinfo 2>/dev/null || true".to_string());
     lines.push("mount -o bind /data/local/tmp/fake_cpuinfo /proc/cpuinfo 2>/dev/null || true".to_string());
 
-    // Fake /proc/uptime random 10..30 days (with realistic hour/min offset + live ticker)
+    // Fake /proc/uptime random 10..30 days (with live 10s ticker)
     let days = phone.uptime_days.clamp(10, 30) as u64;
     let extra_secs = ((phone.id.bytes().next().unwrap_or(5) as u64) * 1931) % 86400;
     let base_uptime_secs = days * 86400 + extra_secs;
-    let boot_epoch = chrono::Utc::now().timestamp().saturating_sub(base_uptime_secs as i64);
-    lines.push(format!("$RP persist.sys.boot.reason.history 'reboot,ota,{boot_epoch}'"));
-    lines.push("if [ -f /data/local/tmp/uptime_ticker.pid ]; then kill $(cat /data/local/tmp/uptime_ticker.pid) 2>/dev/null || true; fi".to_string());
-    lines.push(format!("echo '{base_uptime_secs}.42 {}.68' > /data/local/tmp/fake_uptime", base_uptime_secs * 4));
+    let boot_epoch = chrono::Utc::now()
+        .timestamp()
+        .saturating_sub(base_uptime_secs as i64);
+    lines.push(format!(
+        "$RP persist.sys.boot.reason.history 'reboot,ota,{boot_epoch}'"
+    ));
+    lines.push(
+        "if [ -f /data/local/tmp/uptime_ticker.pid ]; then kill $(cat /data/local/tmp/uptime_ticker.pid) 2>/dev/null || true; fi"
+            .to_string(),
+    );
+    lines.push(format!(
+        "echo '{base_uptime_secs}.42 {}.68' > /data/local/tmp/fake_uptime",
+        base_uptime_secs * 4
+    ));
     lines.push("chmod 644 /data/local/tmp/fake_uptime".to_string());
     lines.push("umount /proc/uptime 2>/dev/null || true".to_string());
     lines.push("mount -o bind /data/local/tmp/fake_uptime /proc/uptime 2>/dev/null || true".to_string());
     lines.push(format!(
         "nohup sh -c 'echo $$ > /data/local/tmp/uptime_ticker.pid; u={base_uptime_secs}; while true; do sleep 10; u=$((u+10)); echo \"$u.42 $((u*4)).68\" > /data/local/tmp/fake_uptime; done' >/dev/null 2>&1 &"
     ));
-
     lines.push(format!("settings put global device_name '{}'", p.display_name));
 
-    let local_script = data_root.join("phones").join(&phone.id).join("apply_identity.sh");
+    let local_script = data_root
+        .join("phones")
+        .join(&phone.id)
+        .join("apply_identity.sh");
     if let Some(parent) = local_script.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let content = lines.join("\n") + "\n";
-    if std::fs::write(&local_script, content).is_ok() {
-        let _ = adb::hidden_command(&adb_bin)
-            .args([
-                "-s",
-                serial,
-                "push",
-                &local_script.to_string_lossy(),
-                "/data/local/tmp/apply_identity.sh",
-            ])
-            .output();
-        let _ = adb::adb_shell(serial, &["sh", "/data/local/tmp/apply_identity.sh"]);
-        if !digits_only.is_empty() {
-            let _ = adb::hidden_command(&adb_bin)
-                .args(["-s", serial, "emu", "phonenumber", &digits_only])
-                .output();
-        }
-        // Soft-restart zygote once so Build.MODEL / Build.BRAND / Build.MANUFACTURER propagate to all Java apps
-        let _ = adb::adb_shell(serial, &["setprop", "ctl.restart", "zygote"]);
-        return true;
+    std::fs::write(&local_script, content).map_err(|e| e.to_string())?;
+
+    let mut push_sh = adb::hidden_command(&adb_bin);
+    push_sh.args([
+        "-s",
+        serial,
+        "push",
+        &local_script.to_string_lossy(),
+        "/data/local/tmp/apply_identity.sh",
+    ]);
+    adb::run_command_with_timeout(&mut push_sh, 15)?;
+    adb::adb_shell_timeout(serial, &["sh", "/data/local/tmp/apply_identity.sh"], 20)?;
+
+    if !digits_only.is_empty() && serial.starts_with("emulator-") {
+        let mut phone_cmd = adb::hidden_command(&adb_bin);
+        phone_cmd.args(["-s", serial, "emu", "phonenumber", &digits_only]);
+        let _ = adb::run_command_with_timeout(&mut phone_cmd, 8);
     }
-    false
+
+    // Soft-restart zygote once so Build.MODEL / Build.BRAND / Build.MANUFACTURER propagate to Java apps
+    adb::adb_shell_timeout(serial, &["setprop", "ctl.restart", "zygote"], 10)?;
+    Ok(true)
 }
 
-fn reapply_post_zygote_sim_props(data_root: &PathBuf, serial: &str, phone: &phones::PhoneProfile) {
+fn reapply_post_zygote_sim_props(data_root: &Path, serial: &str, phone: &phones::PhoneProfile) {
     let Ok(adb_bin) = adb::find_adb() else {
         return;
     };
     let sim: Value = serde_json::from_str(&phone.sim_json).unwrap_or(Value::Null);
     let (def_mcc, def_mnc, _) = phones::country_sim_meta(&phone.country);
-    let sim_op = sim.get("operator_name").and_then(|v| v.as_str()).unwrap_or(&phone.carrier);
+    let sim_op = sim
+        .get("operator_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&phone.carrier);
     let mcc = sim.get("mcc").and_then(|v| v.as_str()).unwrap_or(def_mcc);
     let mnc = sim.get("mnc").and_then(|v| v.as_str()).unwrap_or(def_mnc);
     let iso = phone.country.to_lowercase();
@@ -522,20 +699,26 @@ fn reapply_post_zygote_sim_props(data_root: &PathBuf, serial: &str, phone: &phon
         let _ = std::fs::create_dir_all(parent);
     }
     if std::fs::write(&local_sim, script).is_ok() {
-        let _ = adb::hidden_command(&adb_bin)
-            .args(["-s", serial, "push", &local_sim.to_string_lossy(), "/data/local/tmp/apply_sim.sh"])
-            .output();
-        let _ = adb::adb_shell(serial, &["sh", "/data/local/tmp/apply_sim.sh"]);
+        let mut push_sim = adb::hidden_command(&adb_bin);
+        push_sim.args([
+            "-s",
+            serial,
+            "push",
+            &local_sim.to_string_lossy(),
+            "/data/local/tmp/apply_sim.sh",
+        ]);
+        let _ = adb::run_command_with_timeout(&mut push_sim, 10);
+        let _ = adb::adb_shell_timeout(serial, &["sh", "/data/local/tmp/apply_sim.sh"], 15);
     }
 }
 
-pub fn apply_identity_live(data_root: &PathBuf, phone: &phones::PhoneProfile) -> Result<String, String> {
+pub fn apply_identity_live(data_root: &Path, phone: &phones::PhoneProfile) -> Result<String, String> {
     let serial = adb::resolve_online_serial(&phone.runtime, &phone.adb_serial)?;
-    let restarted = apply_identity_with_resetprop(data_root, &serial, phone);
+    let restarted = apply_identity_with_resetprop(data_root, &serial, phone)?;
     if restarted {
         std::thread::sleep(std::time::Duration::from_secs(12));
         for _ in 0..15 {
-            if let Ok(pid) = adb::adb_shell(&serial, &["pidof", "com.android.phone"]) {
+            if let Ok(pid) = adb::adb_shell_timeout(&serial, &["pidof", "com.android.phone"], 5) {
                 if !pid.trim().is_empty() {
                     break;
                 }
@@ -544,91 +727,179 @@ pub fn apply_identity_live(data_root: &PathBuf, phone: &phones::PhoneProfile) ->
         }
         std::thread::sleep(std::time::Duration::from_secs(4));
     }
-    sync_avd_modem_operator(phone);
+    sync_avd_modem_operator(data_root, phone);
     reapply_post_zygote_sim_props(data_root, &serial, phone);
     let _ = adb::adb_set_gps(&serial, phone.gps_lat, phone.gps_lon);
     let _ = adb::adb_set_timezone(&serial, &phone.timezone);
     Ok(serial)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_boot_provisioner(
     data_root: PathBuf,
-    db: Arc<Mutex<Connection>>,
+    db_arc: Arc<Mutex<Connection>>,
     running_viewers: Arc<Mutex<HashMap<String, u32>>>,
     phone: phones::PhoneProfile,
     local_proxy_port: Option<u16>,
     open_scrcpy: bool,
+    cancel: Arc<AtomicBool>,
 ) {
     tokio::spawn(async move {
         let mut online_serial = None;
         for _ in 0..90 {
-            if let Ok(s) = adb::resolve_online_serial(&phone.runtime, &phone.adb_serial) {
-                if let Ok(booted) = adb::adb_shell(&s, &["getprop", "sys.boot_completed"]) {
-                    if booted.trim() == "1" {
-                        online_serial = Some(s);
-                        break;
-                    }
+            if cancel.load(Ordering::SeqCst) {
+                return;
+            }
+            let rt = phone.runtime.clone();
+            let stored = phone.adb_serial.clone();
+            let poll = tokio::task::spawn_blocking(move || {
+                let s = adb::resolve_online_serial(&rt, &stored).ok()?;
+                let booted = adb::adb_shell_timeout(&s, &["getprop", "sys.boot_completed"], 6).ok()?;
+                if booted.trim() == "1" {
+                    Some(s)
+                } else {
+                    None
                 }
+            })
+            .await
+            .ok()
+            .flatten();
+
+            if let Some(s) = poll {
+                online_serial = Some(s);
+                break;
             }
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
 
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
         let Some(serial) = online_serial else {
             return;
         };
 
-        let zygote_restarted = apply_identity_with_resetprop(&data_root, &serial, &phone);
-        if zygote_restarted {
-            tokio::time::sleep(std::time::Duration::from_secs(12)).await;
-            for _ in 0..20 {
-                if let Ok(pid) = adb::adb_shell(&serial, &["pidof", "com.android.phone"]) {
-                    if !pid.trim().is_empty() {
-                        break;
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let dr = data_root.clone();
+        let s_clone = serial.clone();
+        let p_clone = phone.clone();
+        let apply_res = tokio::task::spawn_blocking(move || {
+            apply_identity_with_resetprop(&dr, &s_clone, &p_clone)
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+
+        if cancel.load(Ordering::SeqCst) {
+            return;
         }
 
-        // Re-apply SIM props, timezone, GPS, battery, animation & proxy after zygote + phone service reload
-        sync_avd_modem_operator(&phone);
-        reapply_post_zygote_sim_props(&data_root, &serial, &phone);
-        let _ = adb::adb_set_gps(&serial, phone.gps_lat, phone.gps_lon);
-        let _ = adb::adb_set_timezone(&serial, &phone.timezone);
-        let batt_level = 35 + (phone.id.bytes().next().unwrap_or(17) % 50) as u8;
-        let _ = adb::adb_shell(&serial, &["dumpsys", "battery", "set", "ac", "0"]);
-        let _ = adb::adb_shell(&serial, &["dumpsys", "battery", "set", "usb", "0"]);
-        let _ = adb::adb_shell(&serial, &["dumpsys", "battery", "set", "level", &batt_level.to_string()]);
-        let _ = adb::adb_shell(&serial, &["settings", "put", "global", "window_animation_scale", "0.5"]);
-        let _ = adb::adb_shell(&serial, &["settings", "put", "global", "transition_animation_scale", "0.5"]);
-        let _ = adb::adb_shell(&serial, &["settings", "put", "global", "animator_duration_scale", "0.5"]);
-        let _ = adb::adb_shell(&serial, &["settings", "put", "global", "stay_on_while_plugged_in", "3"]);
+        match apply_res {
+            Ok(true) => {
+                for _ in 0..12 {
+                    if cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                for _ in 0..20 {
+                    if cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let s2 = serial.clone();
+                    let ready = tokio::task::spawn_blocking(move || {
+                        adb::adb_shell_timeout(&s2, &["pidof", "com.android.phone"], 5)
+                            .map(|v| !v.trim().is_empty())
+                            .unwrap_or(false)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if ready {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                if let Ok(conn) = db_arc.lock() {
+                    db::log_event(
+                        &conn,
+                        "WARN",
+                        "identity",
+                        &format!("Skipping resetprop for '{}': {err}", phone.name),
+                    );
+                }
+            }
+        }
 
-        if let Some(p) = local_proxy_port {
-            let _ = adb::adb_shell(
-                &serial,
-                &["settings", "put", "global", "http_proxy", &format!("127.0.0.1:{p}")],
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
+
+        let dr2 = data_root.clone();
+        let s3 = serial.clone();
+        let p2 = phone.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            reapply_post_zygote_sim_props(&dr2, &s3, &p2);
+            let _ = adb::adb_set_gps(&s3, p2.gps_lat, p2.gps_lon);
+            let _ = adb::adb_set_timezone(&s3, &p2.timezone);
+            let batt_level = 35 + (p2.id.bytes().next().unwrap_or(17) % 50) as u8;
+            let _ = adb::adb_shell_timeout(&s3, &["dumpsys", "battery", "set", "ac", "0"], 6);
+            let _ = adb::adb_shell_timeout(&s3, &["dumpsys", "battery", "set", "usb", "0"], 6);
+            let _ = adb::adb_shell_timeout(
+                &s3,
+                &["dumpsys", "battery", "set", "level", &batt_level.to_string()],
+                6,
             );
+            let _ = adb::adb_shell_timeout(
+                &s3,
+                &["settings", "put", "global", "window_animation_scale", "0.5"],
+                6,
+            );
+            let _ = adb::adb_shell_timeout(
+                &s3,
+                &["settings", "put", "global", "transition_animation_scale", "0.5"],
+                6,
+            );
+            let _ = adb::adb_shell_timeout(
+                &s3,
+                &["settings", "put", "global", "animator_duration_scale", "0.5"],
+                6,
+            );
+            let _ = adb::adb_shell_timeout(
+                &s3,
+                &["settings", "put", "global", "stay_on_while_plugged_in", "3"],
+                6,
+            );
+            if let Some(port) = local_proxy_port {
+                let _ = adb::adb_shell_timeout(
+                    &s3,
+                    &["settings", "put", "global", "http_proxy", &format!("127.0.0.1:{port}")],
+                    6,
+                );
+            }
+        })
+        .await;
+
+        if cancel.load(Ordering::SeqCst) {
+            return;
         }
 
         if open_scrcpy {
             let title = format!("{} [{}]", phone.name, phone.preset);
-            if let Ok(pid) = launch_scrcpy_window(&serial, &title) {
-                if let Ok(mut map) = running_viewers.lock() {
-                    map.insert(phone.id.clone(), pid);
-                }
-            }
+            let _ = launch_scrcpy_for_phone(&running_viewers, &phone.id, &serial, &title);
         }
 
-        if let Ok(conn) = db.lock() {
-            let _ = phones::set_phone_state(&conn, &phone.id, "running");
-            crate::db::log_event(
-                &conn,
-                "INFO",
-                "phone",
-                &format!("Phone '{}' ({}) provisioned & running on {serial}", phone.name, phone.preset),
-            );
+        if !cancel.load(Ordering::SeqCst) {
+            if let Ok(conn) = db_arc.lock() {
+                let _ = phones::set_phone_state(&conn, &phone.id, "running");
+                db::log_event(
+                    &conn,
+                    "INFO",
+                    "phone",
+                    &format!("Phone '{}' ({}) provisioned & running on {serial}", phone.name, phone.preset),
+                );
+            }
         }
     });
 }
