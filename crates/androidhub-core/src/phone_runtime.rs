@@ -113,75 +113,97 @@ pub fn launch_scrcpy_window(serial: &str, title: &str) -> Result<u32, String> {
     Ok(child.id())
 }
 
-fn preset_spoof_props(preset: &str) -> Vec<(&'static str, &'static str)> {
+struct PresetProps {
+    display_name: &'static str,
+    mfg: &'static str,
+    brand: &'static str,
+    model: &'static str,
+    device: &'static str,
+    name: &'static str,
+    board: &'static str,
+    platform: &'static str,
+    soc_mfg: &'static str,
+    soc_model: &'static str,
+    fingerprint: &'static str,
+    description: &'static str,
+    display_id: &'static str,
+    flavor: &'static str,
+    incremental: &'static str,
+    release: &'static str,
+    sdk: &'static str,
+    sec_patch: &'static str,
+    baseband: &'static str,
+}
+
+fn get_preset_props(preset: &str) -> PresetProps {
     match preset {
-        "poco-f6" => vec![
-            ("ro.product.manufacturer", "Xiaomi"),
-            ("ro.product.system.manufacturer", "Xiaomi"),
-            ("ro.product.vendor.manufacturer", "Xiaomi"),
-            ("ro.product.odm.manufacturer", "Xiaomi"),
-            ("ro.product.product.manufacturer", "Xiaomi"),
-            ("ro.product.system_ext.manufacturer", "Xiaomi"),
-            ("ro.product.brand", "POCO"),
-            ("ro.product.system.brand", "POCO"),
-            ("ro.product.vendor.brand", "POCO"),
-            ("ro.product.odm.brand", "POCO"),
-            ("ro.product.product.brand", "POCO"),
-            ("ro.product.system_ext.brand", "POCO"),
-            ("ro.product.model", "24069PC21G"),
-            ("ro.product.system.model", "24069PC21G"),
-            ("ro.product.vendor.model", "24069PC21G"),
-            ("ro.product.odm.model", "24069PC21G"),
-            ("ro.product.product.model", "24069PC21G"),
-            ("ro.product.system_ext.model", "24069PC21G"),
-            ("ro.product.device", "peridot"),
-            ("ro.product.vendor.device", "peridot"),
-            ("ro.product.name", "peridot_global"),
-            ("ro.product.vendor.name", "peridot_global"),
-            ("ro.product.board", "peridot"),
-            ("ro.board.platform", "pineapple"),
-            ("ro.hardware", "qcom"),
-            ("ro.hardware.egl", "adreno"),
-            ("ro.hardware.vulkan", "adreno"),
-            ("ro.build.fingerprint", "POCO/peridot_global/peridot:14/UKQ1.240116.001/V816.0.12.0.UNPMIXM:user/release-keys"),
-            ("ro.product.build.fingerprint", "POCO/peridot_global/peridot:14/UKQ1.240116.001/V816.0.12.0.UNPMIXM:user/release-keys"),
-            ("ro.system.build.fingerprint", "POCO/peridot_global/peridot:14/UKQ1.240116.001/V816.0.12.0.UNPMIXM:user/release-keys"),
-            ("ro.vendor.build.fingerprint", "POCO/peridot_global/peridot:14/UKQ1.240116.001/V816.0.12.0.UNPMIXM:user/release-keys"),
-            ("ro.build.type", "user"),
-            ("ro.build.tags", "release-keys"),
-            ("ro.debuggable", "0"),
-            ("gsm.version.baseband", ".1-00137-PINEAPPLE_GEN_PACK-1.58652.8.62031.3"),
-            ("gsm.version.ril-impl", "Qualcomm RIL 1.0"),
-        ],
-        "lab-d" => vec![
-            ("ro.product.manufacturer", "samsung"),
-            ("ro.product.brand", "samsung"),
-            ("ro.product.model", "SM-S918B"),
-            ("ro.product.device", "dm3q"),
-            ("ro.product.name", "dm3qxxx"),
-            ("ro.board.platform", "kalama"),
-            ("ro.hardware", "qcom"),
-            ("ro.build.type", "user"),
-            ("ro.build.tags", "release-keys"),
-            ("ro.debuggable", "0"),
-        ],
-        _ => vec![
-            ("ro.product.manufacturer", "samsung"),
-            ("ro.product.brand", "samsung"),
-            ("ro.product.model", "SM-A526B"),
-            ("ro.product.device", "a52xq"),
-            ("ro.product.name", "a52xqxx"),
-            ("ro.board.platform", "lito"),
-            ("ro.hardware", "qcom"),
-            ("ro.build.fingerprint", "samsung/a52xqxx/a52xq:14/UP1A.231005.007/A526BXXS8GXE1:user/release-keys"),
-            ("ro.build.type", "user"),
-            ("ro.build.tags", "release-keys"),
-            ("ro.debuggable", "0"),
-        ],
+        "poco-f6" => PresetProps {
+            display_name: "POCO F6",
+            mfg: "Xiaomi",
+            brand: "POCO",
+            model: "24069PC21G",
+            device: "peridot",
+            name: "peridot_global",
+            board: "peridot",
+            platform: "pineapple",
+            soc_mfg: "Qualcomm",
+            soc_model: "SM8635",
+            fingerprint: "POCO/peridot_global/peridot:14/UKQ1.240116.001/V816.0.12.0.UNPMIXM:user/release-keys",
+            description: "peridot_global-user 14 UKQ1.240116.001 V816.0.12.0.UNPMIXM release-keys",
+            display_id: "UKQ1.240116.001",
+            flavor: "peridot_global-user",
+            incremental: "V816.0.12.0.UNPMIXM",
+            release: "14",
+            sdk: "34",
+            sec_patch: "2024-11-01",
+            baseband: ".1-00137-PINEAPPLE_GEN_PACK-1.58652.8.62031.3",
+        },
+        "lab-d" => PresetProps {
+            display_name: "Galaxy S23 Ultra",
+            mfg: "samsung",
+            brand: "samsung",
+            model: "SM-S918B",
+            device: "dm3q",
+            name: "dm3qxxx",
+            board: "kalama",
+            platform: "kalama",
+            soc_mfg: "Qualcomm",
+            soc_model: "SM8550",
+            fingerprint: "samsung/dm3qxxx/dm3q:14/UP1A.231005.007/S918BXXS8CYBD:user/release-keys",
+            description: "dm3qxxx-user 14 UP1A.231005.007 S918BXXS8CYBD release-keys",
+            display_id: "UP1A.231005.007",
+            flavor: "dm3qxxx-user",
+            incremental: "S918BXXS8CYBD",
+            release: "14",
+            sdk: "34",
+            sec_patch: "2025-03-01",
+            baseband: "S918BXXS8CYBD",
+        },
+        _ => PresetProps {
+            display_name: "Galaxy A52 5G",
+            mfg: "samsung",
+            brand: "samsung",
+            model: "SM-A526B",
+            device: "a52xq",
+            name: "a52xqxx",
+            board: "lito",
+            platform: "lito",
+            soc_mfg: "Qualcomm",
+            soc_model: "SM7225",
+            fingerprint: "samsung/a52xqxx/a52xq:14/UP1A.231005.007/A526BXXS8GXE1:user/release-keys",
+            description: "a52xqxx-user 14 UP1A.231005.007 A526BXXS8GXE1 release-keys",
+            display_id: "UP1A.231005.007",
+            flavor: "a52xqxx-user",
+            incremental: "A526BXXS8GXE1",
+            release: "14",
+            sdk: "34",
+            sec_patch: "2024-05-01",
+            baseband: "A526BXXS8GXE1",
+        },
     }
 }
 
-fn apply_identity_with_resetprop(serial: &str, phone: &phones::PhoneProfile) {
+fn apply_identity_with_resetprop(data_root: &PathBuf, serial: &str, phone: &phones::PhoneProfile) {
     let Ok(adb_bin) = adb::find_adb() else {
         return;
     };
@@ -189,52 +211,111 @@ fn apply_identity_with_resetprop(serial: &str, phone: &phones::PhoneProfile) {
     std::thread::sleep(std::time::Duration::from_millis(800));
 
     let resetprop_local = PathBuf::from(r"F:\AndroidHubData\bin\resetprop");
-    if resetprop_local.exists() {
+    if !resetprop_local.exists() {
+        return;
+    }
+
+    let _ = adb::hidden_command(&adb_bin)
+        .args(["-s", serial, "push", &resetprop_local.to_string_lossy(), "/data/local/tmp/resetprop"])
+        .output();
+
+    let p = get_preset_props(&phone.preset);
+    let mut lines = Vec::new();
+    lines.push("#!/system/bin/sh".to_string());
+    lines.push("RP=/data/local/tmp/resetprop".to_string());
+    lines.push("chmod 755 $RP".to_string());
+
+    // Spoof all partitions uniformly so no partition leaks Google/sdk_gphone64
+    let partitions = ["", ".system", ".vendor", ".odm", ".product", ".system_ext", ".bootimage", ".system_dlkm", ".vendor_dlkm"];
+    for part in partitions {
+        lines.push(format!("$RP ro.product{part}.manufacturer '{}'", p.mfg));
+        lines.push(format!("$RP ro.product{part}.brand '{}'", p.brand));
+        lines.push(format!("$RP ro.product{part}.model '{}'", p.model));
+        lines.push(format!("$RP ro.product{part}.device '{}'", p.device));
+        lines.push(format!("$RP ro.product{part}.name '{}'", p.name));
+    }
+    let fp_parts = ["ro.build.fingerprint", "ro.product.build.fingerprint", "ro.system.build.fingerprint", "ro.vendor.build.fingerprint", "ro.odm.build.fingerprint", "ro.bootimage.build.fingerprint", "ro.system_dlkm.build.fingerprint", "ro.system_ext.build.fingerprint", "ro.vendor_dlkm.build.fingerprint"];
+    for fp in fp_parts {
+        lines.push(format!("$RP {fp} '{}'", p.fingerprint));
+    }
+
+    let static_kv = [
+        ("ro.product.board", p.board),
+        ("ro.board.platform", p.platform),
+        ("ro.soc.manufacturer", p.soc_mfg),
+        ("ro.soc.model", p.soc_model),
+        ("ro.hardware", "qcom"),
+        ("ro.boot.hardware", "qcom"),
+        ("ro.hardware.egl", "adreno"),
+        ("ro.hardware.vulkan", "adreno"),
+        ("ro.boot.hardware.vulkan", "adreno"),
+        ("ro.hardware.gralloc", "cros"),
+        ("ro.hardware.power", "qcom"),
+        ("ro.build.characteristics", "default"),
+        ("ro.build.description", p.description),
+        ("ro.build.display.id", p.display_id),
+        ("ro.build.id", p.display_id),
+        ("ro.build.flavor", p.flavor),
+        ("ro.build.product", p.device),
+        ("ro.build.type", "user"),
+        ("ro.build.tags", "release-keys"),
+        ("ro.build.version.incremental", p.incremental),
+        ("ro.build.version.release", p.release),
+        ("ro.build.version.release_or_codename", p.release),
+        ("ro.build.version.release_or_preview_display", p.release),
+        ("ro.build.version.sdk", p.sdk),
+        ("ro.build.version.security_patch", p.sec_patch),
+        ("ro.debuggable", "0"),
+        ("ro.secure", "1"),
+        ("gsm.version.baseband", p.baseband),
+        ("gsm.version.ril-impl", "Qualcomm RIL 1.0"),
+    ];
+    for (k, v) in static_kv {
+        lines.push(format!("$RP {k} '{v}'"));
+    }
+
+    let sim: Value = serde_json::from_str(&phone.sim_json).unwrap_or(Value::Null);
+    let sim_op = sim.get("operator_name").and_then(|v| v.as_str()).unwrap_or(&phone.carrier);
+    let mcc = sim.get("mcc").and_then(|v| v.as_str()).unwrap_or("440");
+    let mnc = sim.get("mnc").and_then(|v| v.as_str()).unwrap_or("10");
+    let iso = phone.country.to_lowercase();
+    let dev_serial = sim.get("serial").and_then(|v| v.as_str()).unwrap_or("AH7788991122");
+
+    lines.push(format!("$RP ro.serialno '{dev_serial}'"));
+    lines.push(format!("$RP ro.boot.serialno '{dev_serial}'"));
+    lines.push(format!("$RP persist.sys.locale '{}'", phone.locale));
+    lines.push(format!("$RP persist.sys.timezone '{}'", phone.timezone));
+    lines.push("$RP gsm.sim.state 'READY'".to_string());
+    lines.push(format!("$RP gsm.sim.operator.alpha '{sim_op}'"));
+    lines.push(format!("$RP gsm.operator.alpha '{sim_op}'"));
+    lines.push(format!("$RP gsm.sim.operator.numeric '{mcc}{mnc}'"));
+    lines.push(format!("$RP gsm.operator.numeric '{mcc}{mnc}'"));
+    lines.push(format!("$RP gsm.sim.operator.iso-country '{iso}'"));
+    lines.push(format!("$RP gsm.operator.iso-country '{iso}'"));
+    lines.push(format!("settings put global device_name '{}'", p.display_name));
+    lines.push("am force-stop com.android.settings".to_string());
+
+    let local_script = data_root.join("phones").join(&phone.id).join("apply_identity.sh");
+    if let Some(parent) = local_script.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let content = lines.join("\n") + "\n";
+    if std::fs::write(&local_script, content).is_ok() {
         let _ = adb::hidden_command(&adb_bin)
-            .args(["-s", serial, "push", &resetprop_local.to_string_lossy(), "/data/local/tmp/resetprop"])
+            .args([
+                "-s",
+                serial,
+                "push",
+                &local_script.to_string_lossy(),
+                "/data/local/tmp/apply_identity.sh",
+            ])
             .output();
-        let _ = adb::adb_shell(serial, &["chmod", "755", "/data/local/tmp/resetprop"]);
-
-        let mut cmds = Vec::new();
-        for (k, v) in preset_spoof_props(&phone.preset) {
-            cmds.push(format!("/data/local/tmp/resetprop -n {k} '{v}'"));
-        }
-
-        // Apply SIM & serial from phone profile
-        let sim: Value = serde_json::from_str(&phone.sim_json).unwrap_or(Value::Null);
-        let sim_op = sim.get("operator_name").and_then(|v| v.as_str()).unwrap_or(&phone.carrier);
-        let mcc = sim.get("mcc").and_then(|v| v.as_str()).unwrap_or("440");
-        let mnc = sim.get("mnc").and_then(|v| v.as_str()).unwrap_or("10");
-        let iso = phone.country.to_lowercase();
-        let dev_serial = sim.get("serial").and_then(|v| v.as_str()).unwrap_or("");
-        if !dev_serial.is_empty() {
-            cmds.push(format!("/data/local/tmp/resetprop -n ro.serialno '{dev_serial}'"));
-            cmds.push(format!("/data/local/tmp/resetprop -n ro.boot.serialno '{dev_serial}'"));
-        }
-        cmds.push(format!("/data/local/tmp/resetprop -n persist.sys.locale '{}'", phone.locale));
-        cmds.push(format!("/data/local/tmp/resetprop -n persist.sys.timezone '{}'", phone.timezone));
-        cmds.push("/data/local/tmp/resetprop -n gsm.sim.state 'READY'".to_string());
-        cmds.push(format!("/data/local/tmp/resetprop -n gsm.sim.operator.alpha '{sim_op}'"));
-        cmds.push(format!("/data/local/tmp/resetprop -n gsm.operator.alpha '{sim_op}'"));
-        cmds.push(format!("/data/local/tmp/resetprop -n gsm.sim.operator.numeric '{mcc}{mnc}'"));
-        cmds.push(format!("/data/local/tmp/resetprop -n gsm.operator.numeric '{mcc}{mnc}'"));
-        cmds.push(format!("/data/local/tmp/resetprop -n gsm.sim.operator.iso-country '{iso}'"));
-        cmds.push(format!("/data/local/tmp/resetprop -n gsm.operator.iso-country '{iso}'"));
-
-        let script = cmds.join("; ");
-        let _ = adb::adb_shell(serial, &["sh", "-c", &script]);
-
-        let device_display_name = match phone.preset.as_str() {
-            "poco-f6" => "POCO F6",
-            "lab-d" => "Galaxy S23 Ultra",
-            _ => "Galaxy A52 5G",
-        };
-        let _ = adb::adb_shell(serial, &["settings", "put", "global", "device_name", device_display_name]);
-        let _ = adb::adb_shell(serial, &["am", "force-stop", "com.android.settings"]);
+        let _ = adb::adb_shell(serial, &["sh", "/data/local/tmp/apply_identity.sh"]);
     }
 }
 
 pub fn spawn_boot_provisioner(
+    data_root: PathBuf,
     db: Arc<Mutex<Connection>>,
     running_viewers: Arc<Mutex<HashMap<String, u32>>>,
     phone: phones::PhoneProfile,
@@ -259,10 +340,8 @@ pub fn spawn_boot_provisioner(
             return;
         };
 
-        // 1. Apply hardware/fingerprint/SIM identity via resetprop
-        apply_identity_with_resetprop(&serial, &phone);
+        apply_identity_with_resetprop(&data_root, &serial, &phone);
 
-        // 2. Apply GPS, timezone, realistic battery level, smoothness tweaks, and local sing-box proxy
         let _ = adb::adb_set_gps(&serial, phone.gps_lat, phone.gps_lon);
         let _ = adb::adb_set_timezone(&serial, &phone.timezone);
         let batt_level = 35 + (phone.id.bytes().next().unwrap_or(17) % 50) as u8;

@@ -226,6 +226,7 @@ async fn start_phone_api(
         Ok((p, lp)) => {
             if p.runtime == "avd" || p.runtime == "qemu-redroid" {
                 phone_runtime::spawn_boot_provisioner(
+                    state.data_root.clone(),
                     state.db.clone(),
                     state.running_viewers.clone(),
                     p,

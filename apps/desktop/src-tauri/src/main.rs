@@ -168,6 +168,7 @@ fn phone_start(state: State<AppState>, id: String) -> Result<(), String> {
     let (p_clone, lp) = phone;
     if p_clone.runtime == "avd" || p_clone.runtime == "qemu-redroid" {
         phone_runtime::spawn_boot_provisioner(
+            state.data_root.clone(),
             state.db.clone(),
             state.running_viewers.clone(),
             p_clone,
