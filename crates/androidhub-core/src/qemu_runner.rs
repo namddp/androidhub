@@ -256,6 +256,17 @@ pub fn create_luks_overlay_image(
     overlay_path: &Path,
     size_mb: u32,
 ) -> Result<LuksOverlayInfo, String> {
+    create_luks_overlay_from_raw(conn, overlay_path, size_mb, None)
+}
+
+/// Creates a LUKS AES-256-XTS overlay image (either blank or converted from a formatted ext4 raw image)
+/// using the passphrase stored in Windows Credential Manager (`org.androidhub.luks/overlay`).
+pub fn create_luks_overlay_from_raw(
+    conn: &Connection,
+    overlay_path: &Path,
+    size_mb: u32,
+    raw_ext4_source: Option<&Path>,
+) -> Result<LuksOverlayInfo, String> {
     let status = inspect_vm_environment();
     if status.qemu_img_path.is_empty() {
         return Err(format!(
@@ -273,8 +284,23 @@ pub fn create_luks_overlay_image(
     let temp_key = std::env::temp_dir().join(format!("ah_luks_{}.key", uuid::Uuid::new_v4()));
     std::fs::write(&temp_key, passphrase.as_bytes()).map_err(|e| e.to_string())?;
 
-    let out = adb::hidden_command(&PathBuf::from(&status.qemu_img_path))
-        .args([
+    let mut cmd = adb::hidden_command(&PathBuf::from(&status.qemu_img_path));
+    if let Some(raw_src) = raw_ext4_source.filter(|p| p.exists()) {
+        cmd.args([
+            "convert",
+            "-f",
+            "raw",
+            "-O",
+            "luks",
+            "--object",
+            &format!("secret,id=sec0,file={}", temp_key.display()),
+            "-o",
+            "key-secret=sec0,cipher-alg=aes-256,cipher-mode=xts,hash-alg=sha256,iter-time=10",
+            &raw_src.to_string_lossy(),
+            &overlay_path.to_string_lossy(),
+        ]);
+    } else {
+        cmd.args([
             "create",
             "-f",
             "luks",
@@ -284,8 +310,9 @@ pub fn create_luks_overlay_image(
             "key-secret=sec0,cipher-alg=aes-256,cipher-mode=xts,hash-alg=sha256,iter-time=10",
             &overlay_path.to_string_lossy(),
             &format!("{size_clamped}M"),
-        ])
-        .output();
+        ]);
+    }
+    let out = cmd.output();
 
     // Zero-overwrite and remove temporary secret file
     let _ = std::fs::write(&temp_key, vec![0u8; 64]);
@@ -295,12 +322,17 @@ pub fn create_luks_overlay_image(
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
+    let mode_tag = if raw_ext4_source.map(|p| p.exists()).unwrap_or(false) {
+        "ext4-formatted"
+    } else {
+        "blank"
+    };
     db::log_event(
         conn,
         "INFO",
         "luks",
         &format!(
-            "Created LUKS AES-256-XTS overlay ({size_clamped} MB) at {}",
+            "Created LUKS AES-256-XTS {mode_tag} overlay ({size_clamped} MB) at {}",
             overlay_path.display()
         ),
     );
@@ -583,18 +615,20 @@ pub fn build_qemu_launch_args_with_luks(
     let rootfs = pack_dir.join("rootfs.img").to_string_lossy().to_string();
     let data_qcow = phone_dir.join("data.qcow2").to_string_lossy().to_string();
 
+    let boot_log = phone_dir.join("boot.log").to_string_lossy().to_string();
+
     let mut args = vec![
         "-M".into(), "q35,i8042=off".into(),
         "-no-reboot".into(),
         "-accel".into(), "whpx".into(),
-        "-cpu".into(), "Haswell-noTSX,-tsc-deadline".into(),
+        "-cpu".into(), "IvyBridge,-tsc-deadline".into(),
         "-smp".into(), "4".into(),
         "-m".into(), "4096".into(),
         "-kernel".into(), kernel,
         "-initrd".into(), initrd,
         "-append".into(),
         format!(
-            "console=ttyS0 androidboot.hardware=redroid androidboot.serialno={serial} androidboot.redroid_gpu_mode=host androidboot.redroid_width={w} androidboot.redroid_height={h} androidboot.redroid_dpi={dpi} androidboot.redroid_fps=60 androidboot.redroid_net_ndns=1 androidboot.use_redroid_omx=0 androidboot.veritymode=disabled androidhub.boot_offset_sec={uptime_offset_secs} androidhub.mask_x86=1"
+            "console=ttyS0 androidboot.hardware=redroid androidboot.use_memfd=1 androidboot.serialno={serial} androidboot.redroid_gpu_mode=guest androidboot.redroid_width={w} androidboot.redroid_height={h} androidboot.redroid_dpi={dpi} androidboot.redroid_fps=60 androidboot.redroid_net_ndns=1 androidboot.use_redroid_omx=0 androidboot.veritymode=disabled androidhub.boot_offset_sec={uptime_offset_secs} androidhub.mask_x86=1"
         ),
         "-device".into(), "virtio-scsi-pci,id=scsi0".into(),
         "-drive".into(), format!("file={rootfs},if=none,id=sys0,format=raw,readonly=on"),
@@ -613,14 +647,19 @@ pub fn build_qemu_launch_args_with_luks(
     }
 
     args.extend([
-        "-netdev".into(), format!("user,id=n0,hostfwd=tcp:127.0.0.1:{adb_port}-:5555"),
+        "-netdev".into(), format!("user,id=n0,net=10.0.2.0/24,dhcpstart=10.0.2.15,hostfwd=tcp:127.0.0.1:{adb_port}-10.0.2.15:5555"),
         "-device".into(), format!("virtio-net-pci,netdev=n0,mac={mac}"),
         "-vga".into(), "none".into(),
-        "-device".into(), format!("virtio-gpu-gl-pci,xres={w},yres={h}"),
-        "-display".into(), "sdl,gl=on".into(),
+        "-device".into(), format!("virtio-gpu-pci,xres={w},yres={h}"),
+        "-device".into(), "virtio-multitouch-pci".into(),
+        "-device".into(), "virtio-keyboard-pci".into(),
+        "-device".into(), "virtio-rng-pci".into(),
+        "-display".into(), "none".into(),
+        "-serial".into(), format!("file:{boot_log}"),
         "-smbios".into(), format!("type=0,vendor={mfg},version=1.0"),
         "-smbios".into(), format!("type=1,manufacturer={mfg},product={model},version=1.0,family={family}"),
-        "-chardev".into(), format!("socket,id=mdm,host=127.0.0.1,port={modem_port},server=off,reconnect-ms=1000"),
+        "-device".into(), "virtio-serial-pci".into(),
+        "-chardev".into(), format!("socket,id=mdm,host=127.0.0.1,port={modem_port},server=off,reconnect=1"),
         "-device".into(), "virtserialport,chardev=mdm,name=ah.modem".into(),
     ]);
     args

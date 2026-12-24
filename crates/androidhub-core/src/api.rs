@@ -1485,6 +1485,7 @@ async fn vm_luks_status_api() -> Json<Value> {
 #[derive(Deserialize)]
 struct LuksCreateReq {
     size_mb: Option<u32>,
+    source_raw_path: Option<String>,
 }
 
 async fn vm_luks_create_api(
@@ -1494,7 +1495,13 @@ async fn vm_luks_create_api(
     let res = tokio::task::spawn_blocking(move || {
         let conn = state.db.lock().unwrap();
         let path = qemu_runner::default_luks_overlay_path();
-        qemu_runner::create_luks_overlay_image(&conn, &path, req.size_mb.unwrap_or(64))
+        let raw_buf = req.source_raw_path.map(std::path::PathBuf::from);
+        qemu_runner::create_luks_overlay_from_raw(
+            &conn,
+            &path,
+            req.size_mb.unwrap_or(64),
+            raw_buf.as_deref(),
+        )
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));

@@ -283,6 +283,29 @@ pub fn resolve_online_serial(runtime: &str, stored_serial: &str) -> Result<Strin
     if stored_serial.trim().is_empty() {
         return Err("Chưa gắn ADB serial cho thiết bị này.".to_string());
     }
+    // For TCP ADB targets (e.g. QEMU-Redroid 127.0.0.1:6300), auto-connect if not yet attached
+    if stored_serial.contains(':') {
+        let already_online = list_adb_devices()
+            .unwrap_or_default()
+            .iter()
+            .any(|d| d.serial == stored_serial && d.state == "device");
+        if !already_online {
+            if let Ok(adb) = find_adb() {
+                let mut cmd = hidden_command(&adb);
+                cmd.args(["connect", stored_serial]);
+                let _ = run_command_with_timeout(&mut cmd, 4);
+            }
+            let now_online = list_adb_devices()
+                .unwrap_or_default()
+                .iter()
+                .any(|d| d.serial == stored_serial && d.state == "device");
+            if !now_online {
+                return Err(format!(
+                    "Máy ảo QEMU '{stored_serial}' đang khởi động, ADB chưa sẵn sàng."
+                ));
+            }
+        }
+    }
     Ok(stored_serial.to_string())
 }
 

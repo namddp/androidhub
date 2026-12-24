@@ -92,14 +92,37 @@ else
   mount -t overlay overlay -o lowerdir=/mnt/lower,upperdir=/mnt/upper/upper,workdir=/mnt/upper/work /mnt/newroot
 fi
 
-if [ ! -x /mnt/newroot/init ]; then
-  echo "[ah-initrd] FATAL: /mnt/newroot/init missing!"
+if [ ! -e /mnt/newroot/init ] && [ ! -x /mnt/newroot/system/bin/init ]; then
+  echo "[ah-initrd] FATAL: /mnt/newroot/system/bin/init missing!"
   ls -la /mnt/newroot
   exec /bin/sh
 fi
 
-echo "[ah-initrd] Switching root to Android /init..."
-exec switch_root /mnt/newroot /init
+mkdir -p /mnt/newroot/vendor/etc/init
+cat > /mnt/newroot/vendor/etc/init/ah_net.rc << 'EOF_AHNET'
+on property:init.svc.netd=running
+    exec -- /system/bin/ip rule add pref 500 to 10.0.2.0/24 lookup main
+    exec -- /system/bin/ip rule add pref 25000 lookup main
+    exec -- /system/bin/ip route replace default via 10.0.2.2 dev eth0 table main
+
+on property:sys.boot_completed=1
+    exec -- /system/bin/ip rule add pref 500 to 10.0.2.0/24 lookup main
+    exec -- /system/bin/ip rule add pref 25000 lookup main
+    exec -- /system/bin/ip route replace default via 10.0.2.2 dev eth0 table main
+EOF_AHNET
+chmod 644 /mnt/newroot/vendor/etc/init/ah_net.rc
+
+INIT_ARGS=""
+for tok in $(cat /proc/cmdline); do
+  case "$tok" in
+    androidboot.*|qemu=*) INIT_ARGS="$INIT_ARGS $tok" ;;
+  esac
+done
+umount /proc 2>/dev/null || true
+umount /sys 2>/dev/null || true
+mount --move /dev /mnt/newroot/dev 2>/dev/null || umount /dev 2>/dev/null || true
+echo "[ah-initrd] Switching root to Android /init $INIT_ARGS"
+exec switch_root /mnt/newroot /init $INIT_ARGS
 EOF_INIT
 chmod +x initrd_root/init
 (cd initrd_root && find . -print0 | cpio --null -ov --format=newc | gzip -9 > "${OUT_DIR}/initrd.img")

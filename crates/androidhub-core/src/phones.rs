@@ -628,6 +628,7 @@ pub fn start_phone_process_with_proxy(
         }
         let pack_dir = PathBuf::from(&status.vm_pack_dir);
         let phone_dir = pack_dir.join("phones").join(&phone.id);
+        let _ = std::fs::create_dir_all(&phone_dir);
         let overlay = phone_dir.join("data.qcow2");
         let adb_port = phone_runtime::pick_free_port(6300);
         let modem_port = phone_runtime::pick_free_port(30100);

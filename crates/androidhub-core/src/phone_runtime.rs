@@ -539,7 +539,13 @@ fn apply_identity_with_resetprop(
     let mut root_cmd = adb::hidden_command(&adb_bin);
     root_cmd.args(["-s", serial, "root"]);
     let _ = adb::run_command_with_timeout(&mut root_cmd, 10);
-    std::thread::sleep(std::time::Duration::from_millis(900));
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    if serial.contains(':') {
+        let mut reconn = adb::hidden_command(&adb_bin);
+        reconn.args(["connect", serial]);
+        let _ = adb::run_command_with_timeout(&mut reconn, 5);
+        std::thread::sleep(std::time::Duration::from_millis(600));
+    }
 
     if !adb::adb_is_root(serial) {
         return Err(
@@ -611,18 +617,12 @@ fn apply_identity_with_resetprop(
         lines.push(format!("$RP {fp} '{}'", p.fingerprint));
     }
 
-    // Keep ro.hardware.egl=emulation & gralloc/vulkan=ranchu so RenderThread stays 100% stable on AVD
-    let static_kv = [
+    let is_redroid = phone.runtime == "qemu-redroid";
+    let mut static_kv: Vec<(&str, &str)> = vec![
         ("ro.product.board", p.board),
         ("ro.board.platform", p.platform),
         ("ro.soc.manufacturer", p.soc_mfg),
         ("ro.soc.model", p.soc_model),
-        ("ro.hardware", "qcom"),
-        ("ro.hardware.egl", "emulation"),
-        ("persist.graphics.egl", "emulation"),
-        ("ro.hardware.gralloc", "ranchu"),
-        ("ro.hardware.vulkan", "ranchu"),
-        ("ro.boot.hardware.vulkan", "ranchu"),
         ("ro.build.characteristics", "default"),
         ("ro.build.description", p.description),
         ("ro.build.display.id", p.display_id),
@@ -638,6 +638,17 @@ fn apply_identity_with_resetprop(
         ("gsm.version.baseband", p.baseband),
         ("gsm.version.ril-impl", "Qualcomm RIL 1.0"),
     ];
+    if !is_redroid {
+        // Keep ro.hardware.egl=emulation & gralloc/vulkan=ranchu so RenderThread stays 100% stable on AVD
+        static_kv.extend([
+            ("ro.hardware", "qcom"),
+            ("ro.hardware.egl", "emulation"),
+            ("persist.graphics.egl", "emulation"),
+            ("ro.hardware.gralloc", "ranchu"),
+            ("ro.hardware.vulkan", "ranchu"),
+            ("ro.boot.hardware.vulkan", "ranchu"),
+        ]);
+    }
     for (k, v) in static_kv {
         lines.push(format!("$RP {k} '{v}'"));
     }
@@ -682,33 +693,8 @@ fn apply_identity_with_resetprop(
         lines.push("$RP ro.enable.native.bridge.exec '1'".to_string());
     }
 
-    // Safe ARMv8.2 feature set matching libndk_translation capabilities (prevents SIGILL on HWCAPS probes)
-    let cpu_part = match phone.preset.as_str() {
-        "poco-f6" => "0xd80",
-        "lab-d" => "0xd4e",
-        _ => "0xd05",
-    };
-    lines.push("cat << 'EOF_CPU' > /data/local/tmp/fake_cpuinfo".to_string());
-    for core in 0..8 {
-        lines.push(format!("processor\t: {core}"));
-        lines.push("BogoMIPS\t: 38.40".to_string());
-        lines.push(
-            "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp"
-                .to_string(),
-        );
-        lines.push("CPU implementer\t: 0x41".to_string());
-        lines.push("CPU architecture: 8".to_string());
-        lines.push("CPU variant\t: 0x0".to_string());
-        lines.push(format!("CPU part\t: {cpu_part}"));
-        lines.push("CPU revision\t: 1".to_string());
-        lines.push(String::new());
-    }
-    lines.push("EOF_CPU".to_string());
-    lines.push("chmod 444 /data/local/tmp/fake_cpuinfo".to_string());
-    lines.push("umount /proc/cpuinfo 2>/dev/null || true".to_string());
-    lines.push("mount -o bind /data/local/tmp/fake_cpuinfo /proc/cpuinfo 2>/dev/null || true".to_string());
-
-    // Fake /proc/uptime random 10..30 days (with live 10s ticker)
+    // On qemu-redroid, our custom Linux 6.6.63 kernel ALREADY cloaks /proc/cpuinfo, /proc/uptime,
+    // /proc/stat btime & CLOCK_BOOTTIME natively! Only bind-mount on AVD.
     let days = phone.uptime_days.clamp(10, 30) as u64;
     let extra_secs = ((phone.id.bytes().next().unwrap_or(5) as u64) * 1931) % 86400;
     let base_uptime_secs = days * 86400 + extra_secs;
@@ -718,20 +704,52 @@ fn apply_identity_with_resetprop(
     lines.push(format!(
         "$RP persist.sys.boot.reason.history 'reboot,ota,{boot_epoch}'"
     ));
-    lines.push(
-        "if [ -f /data/local/tmp/uptime_ticker.pid ]; then kill $(cat /data/local/tmp/uptime_ticker.pid) 2>/dev/null || true; fi"
-            .to_string(),
-    );
-    lines.push(format!(
-        "echo '{base_uptime_secs}.42 {}.68' > /data/local/tmp/fake_uptime",
-        base_uptime_secs * 4
-    ));
-    lines.push("chmod 644 /data/local/tmp/fake_uptime".to_string());
-    lines.push("umount /proc/uptime 2>/dev/null || true".to_string());
-    lines.push("mount -o bind /data/local/tmp/fake_uptime /proc/uptime 2>/dev/null || true".to_string());
-    lines.push(format!(
-        "nohup sh -c 'echo $$ > /data/local/tmp/uptime_ticker.pid; u={base_uptime_secs}; while true; do sleep 10; u=$((u+10)); echo \"$u.42 $((u*4)).68\" > /data/local/tmp/fake_uptime; done' >/dev/null 2>&1 &"
-    ));
+
+    if !is_redroid {
+        let cpu_part = match phone.preset.as_str() {
+            "poco-f6" => "0xd80",
+            "lab-d" => "0xd4e",
+            _ => "0xd05",
+        };
+        lines.push("cat << 'EOF_CPU' > /data/local/tmp/fake_cpuinfo".to_string());
+        for core in 0..8 {
+            lines.push(format!("processor\t: {core}"));
+            lines.push("BogoMIPS\t: 38.40".to_string());
+            lines.push(
+                "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp"
+                    .to_string(),
+            );
+            lines.push("CPU implementer\t: 0x41".to_string());
+            lines.push("CPU architecture: 8".to_string());
+            lines.push("CPU variant\t: 0x0".to_string());
+            lines.push(format!("CPU part\t: {cpu_part}"));
+            lines.push("CPU revision\t: 1".to_string());
+            lines.push(String::new());
+        }
+        lines.push("EOF_CPU".to_string());
+        lines.push("chmod 444 /data/local/tmp/fake_cpuinfo".to_string());
+        lines.push("umount /proc/cpuinfo 2>/dev/null || true".to_string());
+        lines.push("mount -o bind /data/local/tmp/fake_cpuinfo /proc/cpuinfo 2>/dev/null || true".to_string());
+
+        lines.push(
+            "if [ -f /data/local/tmp/uptime_ticker.pid ]; then kill $(cat /data/local/tmp/uptime_ticker.pid) 2>/dev/null || true; fi"
+                .to_string(),
+        );
+        lines.push(format!(
+            "echo '{base_uptime_secs}.42 {}.68' > /data/local/tmp/fake_uptime",
+            base_uptime_secs * 4
+        ));
+        lines.push("chmod 644 /data/local/tmp/fake_uptime".to_string());
+        lines.push("umount /proc/uptime 2>/dev/null || true".to_string());
+        lines.push("mount -o bind /data/local/tmp/fake_uptime /proc/uptime 2>/dev/null || true".to_string());
+        lines.push(format!(
+            "nohup sh -c 'echo $$ > /data/local/tmp/uptime_ticker.pid; u={base_uptime_secs}; while true; do sleep 10; u=$((u+10)); echo \"$u.42 $((u*4)).68\" > /data/local/tmp/fake_uptime; done' >/dev/null 2>&1 &"
+        ));
+    } else {
+        // Restore /dev/input/event* nodes wiped by redroid.common.rc early-init so virtio-multitouch works with ah-touch!
+        lines.push("mkdir -p /dev/input".to_string());
+        lines.push("for d in /sys/class/input/event*; do n=$(basename \"$d\"); dev=$(cat \"$d/dev\" 2>/dev/null); maj=${dev%:*}; min=${dev#*:}; [ -n \"$maj\" ] && [ ! -e \"/dev/input/$n\" ] && mknod \"/dev/input/$n\" c \"$maj\" \"$min\" && chmod 660 \"/dev/input/$n\"; done".to_string());
+    }
     lines.push(format!("settings put global device_name '{}'", p.display_name));
 
     let local_script = data_root
