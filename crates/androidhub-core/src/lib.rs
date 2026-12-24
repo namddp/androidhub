@@ -109,12 +109,16 @@ impl AppState {
     }
 }
 
-/// Returns Ok(true) if this is the single primary desktop instance, Ok(false) if another copy is already running.
+/// Returns true if this is the single primary desktop instance, false if another copy is already running
+/// (in which case it restores and brings the existing Android Hub window to the foreground).
 #[cfg(windows)]
 pub fn try_acquire_single_instance() -> bool {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
 
     let name: Vec<u16> = "Local\\AndroidHub_SingleInstance_Mutex"
         .encode_utf16()
@@ -126,7 +130,15 @@ pub fn try_acquire_single_instance() -> bool {
             return true;
         }
         // Intentionally leak mutex handle for the lifetime of the process
-        GetLastError() != ERROR_ALREADY_EXISTS
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let title: Vec<u16> = "Android Hub".encode_utf16().chain(Some(0)).collect();
+            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+            return false;
+        }
+        true
     }
 }
 

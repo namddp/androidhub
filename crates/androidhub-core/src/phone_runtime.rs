@@ -931,6 +931,173 @@ fn reapply_post_zygote_sim_props(data_root: &Path, serial: &str, phone: &phones:
     }
 }
 
+/// Generates an on-device battery simulation daemon:
+/// - Starts at `initial_level` (random 15%-95%).
+/// - Discharges naturally until <= 15%, then plugs in AC charger (`ac=1`, `status=2`).
+/// - Charges naturally until >= 95%, then unplugs (`ac=0`, `status=3`) and repeats forever.
+pub fn build_battery_daemon_script(initial_level: u8) -> String {
+    let lvl = initial_level.clamp(15, 95);
+    let init_charging = if lvl <= 15 { 1 } else { 0 };
+    format!(
+        "#!/system/bin/sh\n\
+         PIDFILE=/data/local/tmp/ah_battery_sim.pid\n\
+         if [ -f \"$PIDFILE\" ]; then\n\
+           OLD=$(cat \"$PIDFILE\" 2>/dev/null)\n\
+           [ -n \"$OLD\" ] && kill \"$OLD\" 2>/dev/null || true\n\
+         fi\n\
+         apply_batt() {{\n\
+           L=$1; CHG=$2\n\
+           if [ \"$CHG\" -eq 1 ]; then\n\
+             ST=2; AC=1; MV=$((3760 + L * 7)); TMP=$((345 + (L % 40)))\n\
+           else\n\
+             ST=3; AC=0; MV=$((3650 + L * 7)); TMP=$((285 + (L % 45)))\n\
+           fi\n\
+           dumpsys battery set level \"$L\" >/dev/null 2>&1\n\
+           dumpsys battery set voltage \"$MV\" >/dev/null 2>&1\n\
+           dumpsys battery set temp \"$TMP\" >/dev/null 2>&1\n\
+           dumpsys battery set health 2 >/dev/null 2>&1\n\
+           dumpsys battery set status \"$ST\" >/dev/null 2>&1\n\
+           dumpsys battery set usb 0 >/dev/null 2>&1\n\
+           dumpsys battery set wireless 0 >/dev/null 2>&1\n\
+           dumpsys battery set ac \"$AC\" >/dev/null 2>&1\n\
+           dumpsys battery set present 1 >/dev/null 2>&1\n\
+         }}\n\
+         apply_batt {lvl} {init_charging}\n\
+         nohup sh -c '\n\
+           echo $$ > /data/local/tmp/ah_battery_sim.pid\n\
+           LVL={lvl}\n\
+           CHG={init_charging}\n\
+           rand_num() {{ R=$(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -d \" \\n\"); echo \"${{R:-50}}\"; }}\n\
+           while true; do\n\
+             R=$(rand_num)\n\
+             if [ \"$CHG\" -eq 0 ]; then\n\
+               WAIT=$((140 + (R % 91)))\n\
+               sleep \"$WAIT\"\n\
+               LVL=$((LVL - 1))\n\
+               if [ \"$LVL\" -le 15 ]; then\n\
+                 LVL=15\n\
+                 CHG=1\n\
+               fi\n\
+             else\n\
+               WAIT=$((40 + (R % 26)))\n\
+               sleep \"$WAIT\"\n\
+               LVL=$((LVL + 1))\n\
+               if [ \"$LVL\" -ge 95 ]; then\n\
+                 LVL=95\n\
+                 CHG=0\n\
+               fi\n\
+             fi\n\
+             if [ \"$CHG\" -eq 1 ]; then\n\
+               ST=2; AC=1; MV=$((3760 + LVL * 7)); TMP=$((345 + (LVL % 40)))\n\
+             else\n\
+               ST=3; AC=0; MV=$((3650 + LVL * 7)); TMP=$((285 + (LVL % 45)))\n\
+             fi\n\
+             dumpsys battery set present 1 >/dev/null 2>&1\n\
+             dumpsys battery set health 2 >/dev/null 2>&1\n\
+             dumpsys battery set ac \"$AC\" >/dev/null 2>&1\n\
+             dumpsys battery set status \"$ST\" >/dev/null 2>&1\n\
+             dumpsys battery set level \"$LVL\" >/dev/null 2>&1\n\
+             dumpsys battery set voltage \"$MV\" >/dev/null 2>&1\n\
+             dumpsys battery set temp \"$TMP\" >/dev/null 2>&1\n\
+           done\n\
+         ' >/dev/null 2>&1 &\n"
+    )
+}
+
+/// Generates a real virtual Wi-Fi AP (`hostapd` on `wlan1` + `dnsmasq` DHCP + `iptables` NAT to `eth0`)
+/// and connects Android's real `WifiManager` on `wlan0` (`mac80211_hwsim`).
+pub fn build_redroid_wifi_script(phone: &phones::PhoneProfile) -> String {
+    let tag: String = phone
+        .id
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(4)
+        .collect::<String>()
+        .to_uppercase();
+    let tag = if tag.len() == 4 { tag } else { "A4F2".to_string() };
+    let prefix = match phone.country.to_uppercase().as_str() {
+        "JP" => "NTT-FLETS-5G",
+        "VN" => "VNPT-5G",
+        "US" => "Xfinity-5G",
+        "KR" => "KT_GiGA_5G",
+        "GB" | "UK" => "BT-Hub6",
+        "DE" => "FRITZBox-5G",
+        "SG" => "Singtel-5G",
+        _ => "TP-Link_5G",
+    };
+    let ssid = format!("{prefix}-{tag}");
+    let pass = format!("AhWiFi{tag}2026");
+    let b1 = 0x20u8 | (phone.id.bytes().nth(0).unwrap_or(0x4a) & 0x0e);
+    let b2 = phone.id.bytes().nth(1).unwrap_or(0x88);
+    let b3 = phone.id.bytes().nth(2).unwrap_or(0x3c);
+    let b4 = phone.id.bytes().nth(3).unwrap_or(0x91);
+    let bssid = format!("02:{b1:02x}:{b2:02x}:{b3:02x}:{b4:02x}:01");
+
+    format!(
+        "#!/system/bin/sh\n\
+         [ -x /vendor/bin/hw/hostapd ] || exit 0\n\
+         ip link show wlan1 >/dev/null 2>&1 || exit 0\n\
+         killall hostapd 2>/dev/null || true\n\
+         if [ -f /data/local/tmp/ah_dnsmasq.pid ]; then kill $(cat /data/local/tmp/ah_dnsmasq.pid) 2>/dev/null || true; fi\n\
+         cat > /data/local/tmp/ah_hostapd.conf << 'EOF_HAPD'\n\
+interface=wlan1\n\
+driver=nl80211\n\
+bssid={bssid}\n\
+ssid={ssid}\n\
+hw_mode=g\n\
+channel=6\n\
+ieee80211n=1\n\
+wmm_enabled=1\n\
+auth_algs=1\n\
+wpa=2\n\
+wpa_passphrase={pass}\n\
+wpa_key_mgmt=WPA-PSK\n\
+rsn_pairwise=CCMP\n\
+EOF_HAPD\n\
+         ip link set wlan1 down 2>/dev/null || true\n\
+         ip link set wlan1 address {bssid} 2>/dev/null || true\n\
+         ip link set wlan1 up 2>/dev/null || true\n\
+         ip addr replace 192.168.43.1/24 dev wlan1 2>/dev/null || true\n\
+         echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true\n\
+         echo 1 > /proc/sys/net/ipv4/conf/all/arp_ignore 2>/dev/null || true\n\
+         echo 2 > /proc/sys/net/ipv4/conf/all/arp_announce 2>/dev/null || true\n\
+         echo 0 > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || true\n\
+         echo 0 > /proc/sys/net/ipv4/conf/wlan0/rp_filter 2>/dev/null || true\n\
+         echo 0 > /proc/sys/net/ipv4/conf/wlan1/rp_filter 2>/dev/null || true\n\
+         /vendor/bin/hw/hostapd -B /data/local/tmp/ah_hostapd.conf >/data/local/tmp/ah_hostapd.log 2>&1 || true\n\
+         sleep 1\n\
+         ip addr replace 192.168.43.1/24 dev wlan1 2>/dev/null || true\n\
+         /system/bin/dnsmasq --interface=wlan1 --bind-interfaces --listen-address=192.168.43.1 --dhcp-range=192.168.43.10,192.168.43.50,255.255.255.0,12h --dhcp-option=3,192.168.43.1 --dhcp-option=6,8.8.8.8,1.1.1.1 --dhcp-leasefile=/data/local/tmp/ah_dhcp.leases --pid-file=/data/local/tmp/ah_dnsmasq.pid 2>/dev/null || true\n\
+         iptables -t nat -C POSTROUTING -s 192.168.43.0/24 -o eth0 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s 192.168.43.0/24 -o eth0 -j MASQUERADE 2>/dev/null || true\n\
+         iptables -C FORWARD -i wlan1 -o eth0 -j ACCEPT 2>/dev/null || iptables -A FORWARD -i wlan1 -o eth0 -j ACCEPT 2>/dev/null || true\n\
+         iptables -C FORWARD -i eth0 -o wlan1 -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -A FORWARD -i eth0 -o wlan1 -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true\n\
+         ip rule add pref 500 to 10.0.2.0/24 lookup main 2>/dev/null || true\n\
+         ip rule add pref 600 to 192.168.43.0/24 lookup main 2>/dev/null || true\n\
+         ip rule add pref 25000 lookup main 2>/dev/null || true\n\
+         cmd wifi set-wifi-enabled enabled >/dev/null 2>&1 || true\n\
+         sleep 2\n\
+         cmd wifi connect-network '{ssid}' wpa2 '{pass}' >/dev/null 2>&1 || true\n"
+    )
+}
+
+fn push_and_run_script(data_root: &Path, phone_id: &str, serial: &str, name: &str, content: &str, timeout_secs: u64) {
+    let Ok(adb_bin) = adb::find_adb() else {
+        return;
+    };
+    let local = data_root.join("phones").join(phone_id).join(name);
+    if let Some(parent) = local.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(&local, content).is_ok() {
+        let remote = format!("/data/local/tmp/{name}");
+        let mut push = adb::hidden_command(&adb_bin);
+        push.args(["-s", serial, "push", &local.to_string_lossy(), &remote]);
+        let _ = adb::run_command_with_timeout(&mut push, 10);
+        let _ = adb::adb_shell_timeout(serial, &["chmod", "755", &remote], 5);
+        let _ = adb::adb_shell_timeout(serial, &["sh", &remote], timeout_secs);
+    }
+}
+
 pub fn apply_identity_live(data_root: &Path, phone: &phones::PhoneProfile) -> Result<String, String> {
     let serial = adb::resolve_online_serial(&phone.runtime, &phone.adb_serial)?;
     let restarted = apply_identity_with_resetprop(data_root, &serial, phone)?;
@@ -1064,17 +1231,40 @@ pub fn spawn_boot_provisioner(
         let s3 = serial.clone();
         let p2 = phone.clone();
         let _ = tokio::task::spawn_blocking(move || {
+            use rand::Rng;
             reapply_post_zygote_sim_props(&dr2, &s3, &p2);
             let _ = adb::adb_set_gps(&s3, p2.gps_lat, p2.gps_lon);
             let _ = adb::adb_set_timezone(&s3, &p2.timezone);
-            let batt_level = 35 + (p2.id.bytes().next().unwrap_or(17) % 50) as u8;
-            let _ = adb::adb_shell_timeout(&s3, &["dumpsys", "battery", "set", "ac", "0"], 6);
-            let _ = adb::adb_shell_timeout(&s3, &["dumpsys", "battery", "set", "usb", "0"], 6);
-            let _ = adb::adb_shell_timeout(
-                &s3,
-                &["dumpsys", "battery", "set", "level", &batt_level.to_string()],
-                6,
-            );
+
+            // Ensure SetupWizard never blocks homescreen / CH Play
+            let _ = adb::adb_shell_timeout(&s3, &["settings", "put", "global", "device_provisioned", "1"], 6);
+            let _ = adb::adb_shell_timeout(&s3, &["settings", "put", "secure", "user_setup_complete", "1"], 6);
+
+            // Launch realistic dynamic battery simulation (random 15%-95%, auto-charge <=15% -> unplug >=95%)
+            let init_batt: u8 = rand::rng().random_range(15..=95);
+            let batt_script = build_battery_daemon_script(init_batt);
+            push_and_run_script(&dr2, &p2.id, &s3, "ah_battery_sim.sh", &batt_script, 12);
+
+            // On qemu-redroid, bind vendor.qemu.vport.modem=/dev/ah_modem for Cuttlefish AIDL RIL and start virtual Wi-Fi AP
+            if p2.runtime == "qemu-redroid" {
+                let _ = adb::adb_shell_timeout(
+                    &s3,
+                    &[
+                        "[ -x /vendor/bin/ah_setup_modem.sh ] && /vendor/bin/ah_setup_modem.sh; setprop vendor.qemu.vport.modem /dev/ah_modem; setprop ctl.restart vendor.ril-daemon",
+                    ],
+                    8,
+                );
+                let wifi_script = build_redroid_wifi_script(&p2);
+                push_and_run_script(&dr2, &p2.id, &s3, "ah_wifi_setup.sh", &wifi_script, 15);
+            } else if s3.starts_with("emulator-") {
+                if let Ok(adb_bin) = adb::find_adb() {
+                    let bars: u8 = rand::rng().random_range(1..=4);
+                    let mut cmd = adb::hidden_command(&adb_bin);
+                    cmd.args(["-s", &s3, "emu", "gsm", "signal-profile", &bars.to_string()]);
+                    let _ = adb::run_command_with_timeout(&mut cmd, 6);
+                }
+            }
+
             let _ = adb::adb_shell_timeout(
                 &s3,
                 &["settings", "put", "global", "window_animation_scale", "0.5"],
@@ -1148,6 +1338,43 @@ pub fn spawn_boot_provisioner(
                 );
             }
         }
+
+        // For AVD emulators, keep SIM signal oscillating naturally across 1-4 bars until stopped
+        if serial.starts_with("emulator-") {
+            while !cancel.load(Ordering::SeqCst) {
+                let wait_secs: u64 = {
+                    use rand::Rng;
+                    rand::rng().random_range(25..=50)
+                };
+                for _ in 0..wait_secs {
+                    if cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                let s_sig = serial.clone();
+                let bars: u8 = {
+                    use rand::Rng;
+                    rand::rng().random_range(1..=4)
+                };
+                let ok = tokio::task::spawn_blocking(move || {
+                    if let Ok(adb_bin) = adb::find_adb() {
+                        let mut cmd = adb::hidden_command(&adb_bin);
+                        cmd.args(["-s", &s_sig, "emu", "gsm", "signal-profile", &bars.to_string()]);
+                        adb::run_command_with_timeout(&mut cmd, 6)
+                            .map(|o| o.status.success())
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    }
+                })
+                .await
+                .unwrap_or(false);
+                if !ok {
+                    break;
+                }
+            }
+        }
     });
 }
 
@@ -1169,5 +1396,58 @@ mod tests {
         let args = build_scrcpy_args("127.0.0.1:6300", "POCO-F6-2", true);
         assert!(args.contains(&"--no-audio".to_string()));
         assert!(!args.contains(&"--audio-codec=aac".to_string()));
+    }
+
+    #[test]
+    fn battery_daemon_enforces_15_to_95_cycle() {
+        let s = build_battery_daemon_script(52);
+        assert!(s.contains("LVL=52"));
+        assert!(s.contains("CHG=0"));
+        assert!(s.contains("-le 15"));
+        assert!(s.contains("-ge 95"));
+        assert!(s.contains("dumpsys battery set present 1"));
+        assert!(s.contains("dumpsys battery set health 2"));
+
+        let s_low = build_battery_daemon_script(10);
+        assert!(s_low.contains("LVL=15"));
+        assert!(s_low.contains("CHG=1"));
+    }
+
+    #[test]
+    fn redroid_wifi_script_configures_hostapd_dnsmasq_nat_and_connect() {
+        let phone = phones::PhoneProfile {
+            id: "16884cf4-18ab-4e26-8571-3266ddc1af8d".into(),
+            name: "POCO-F6-2".into(),
+            preset: "poco-f6".into(),
+            platform: "android14-qemu".into(),
+            runtime: "qemu-redroid".into(),
+            adb_serial: "127.0.0.1:6300".into(),
+            country: "JP".into(),
+            locale: "ja-JP".into(),
+            timezone: "Asia/Tokyo".into(),
+            carrier: "NTT DOCOMO".into(),
+            proxy: String::new(),
+            state: "running".into(),
+            muted: false,
+            rest_mode: false,
+            folder: String::new(),
+            tags: "[]".into(),
+            notes: String::new(),
+            gps_lat: 35.67,
+            gps_lon: 139.65,
+            sim_json: "{}".into(),
+            proxy_rotation: "[]".into(),
+            arm_mode: "ndk-arm64".into(),
+            uptime_days: 18,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let w = build_redroid_wifi_script(&phone);
+        assert!(w.contains("ssid=NTT-FLETS-5G-1688"));
+        assert!(w.contains("interface=wlan1"));
+        assert!(w.contains("/vendor/bin/hw/hostapd"));
+        assert!(w.contains("/system/bin/dnsmasq"));
+        assert!(w.contains("MASQUERADE"));
+        assert!(w.contains("cmd wifi connect-network 'NTT-FLETS-5G-1688' wpa2"));
     }
 }
