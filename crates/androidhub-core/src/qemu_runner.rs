@@ -604,6 +604,36 @@ pub fn build_qemu_launch_args_with_luks(
     luks_overlay: Option<&Path>,
     luks_pipe: Option<&str>,
 ) -> Vec<String> {
+    let mono_offset_secs = (uptime_offset_secs * 62) / 100;
+    build_qemu_launch_args_full(
+        pack_dir,
+        phone_dir,
+        adb_port,
+        modem_port,
+        preset,
+        serial,
+        mac,
+        uptime_offset_secs,
+        mono_offset_secs,
+        luks_overlay,
+        luks_pipe,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_qemu_launch_args_full(
+    pack_dir: &Path,
+    phone_dir: &Path,
+    adb_port: u16,
+    modem_port: u16,
+    preset: &str,
+    serial: &str,
+    mac: &str,
+    uptime_offset_secs: u64,
+    mono_offset_secs: u64,
+    luks_overlay: Option<&Path>,
+    luks_pipe: Option<&str>,
+) -> Vec<String> {
     let (w, h, dpi, mfg, model, family) = match preset {
         "poco-f6" => (1220, 2712, 480, "Xiaomi", "24069PC21G", "peridot"),
         "lab-d" => (1080, 2400, 420, "samsung", "SM-S918B", "GalaxyS23Ultra"),
@@ -616,6 +646,7 @@ pub fn build_qemu_launch_args_with_luks(
     let data_qcow = phone_dir.join("data.qcow2").to_string_lossy().to_string();
 
     let boot_log = phone_dir.join("boot.log").to_string_lossy().to_string();
+    let clamped_mono = mono_offset_secs.min(uptime_offset_secs);
 
     let mut args = vec![
         "-M".into(), "q35,i8042=off".into(),
@@ -628,7 +659,7 @@ pub fn build_qemu_launch_args_with_luks(
         "-initrd".into(), initrd,
         "-append".into(),
         format!(
-            "console=ttyS0 androidboot.hardware=redroid androidboot.use_memfd=1 androidboot.serialno={serial} androidboot.redroid_gpu_mode=guest androidboot.redroid_width={w} androidboot.redroid_height={h} androidboot.redroid_dpi={dpi} androidboot.redroid_fps=60 androidboot.redroid_net_ndns=1 androidboot.use_redroid_omx=0 androidboot.veritymode=disabled androidhub.boot_offset_sec={uptime_offset_secs} androidhub.mask_x86=1"
+            "console=ttyS0 androidboot.hardware=redroid androidboot.use_memfd=1 androidboot.serialno={serial} androidboot.redroid_gpu_mode=guest androidboot.redroid_width={w} androidboot.redroid_height={h} androidboot.redroid_dpi={dpi} androidboot.redroid_fps=60 androidboot.redroid_net_ndns=1 androidboot.use_redroid_omx=0 androidboot.veritymode=disabled androidhub.boot_offset_sec={uptime_offset_secs} androidhub.mono_offset_sec={clamped_mono} androidhub.mask_x86=1"
         ),
         "-device".into(), "virtio-scsi-pci,id=scsi0".into(),
         "-drive".into(), format!("file={rootfs},if=none,id=sys0,format=raw,readonly=on"),

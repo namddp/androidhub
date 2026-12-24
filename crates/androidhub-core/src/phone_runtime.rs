@@ -782,17 +782,18 @@ fn apply_identity_with_resetprop(
         lines.push("$RP ro.enable.native.bridge.exec '1'".to_string());
     }
 
-    // On qemu-redroid, our custom Linux 6.6.63 kernel ALREADY cloaks /proc/cpuinfo, /proc/uptime,
-    // /proc/stat btime & CLOCK_BOOTTIME natively! Only bind-mount on AVD.
-    let days = phone.uptime_days.clamp(10, 30) as u64;
-    let extra_secs = ((phone.id.bytes().next().unwrap_or(5) as u64) * 1931) % 86400;
-    let base_uptime_secs = days * 86400 + extra_secs;
-    let boot_epoch = chrono::Utc::now()
-        .timestamp()
-        .saturating_sub(base_uptime_secs as i64);
+    // On qemu-redroid, our custom Linux 6.6.63 kernel natively shifts CLOCK_BOOTTIME, CLOCK_MONOTONIC,
+    // vDSO, sysinfo(2), /proc/uptime, and /proc/stat btime at timekeeping_init().
+    // Sync Android-level boot metadata (ro.runtime.firstboot, boot_count, boot.reason.history) to the exact same virtual boot epoch!
+    let up = phones::resolve_phone_uptime_profile(data_root, phone);
+    let base_uptime_secs = up.boot_offset_sec;
+    let boot_epoch = up.boot_epoch_sec;
+    let boot_epoch_ms = boot_epoch.saturating_mul(1000);
     lines.push(format!(
         "$RP persist.sys.boot.reason.history 'reboot,ota,{boot_epoch}'"
     ));
+    lines.push(format!("$RP ro.runtime.firstboot '{boot_epoch_ms}'"));
+    lines.push(format!("settings put global boot_count '{}'", up.boot_count));
 
     if !is_redroid {
         let cpu_part = match phone.preset.as_str() {
@@ -824,15 +825,18 @@ fn apply_identity_with_resetprop(
             "if [ -f /data/local/tmp/uptime_ticker.pid ]; then kill $(cat /data/local/tmp/uptime_ticker.pid) 2>/dev/null || true; fi"
                 .to_string(),
         );
+        let idle_pct = 83u64 + (base_uptime_secs % 9);
+        let base_idle_secs = (up.mono_offset_sec * 4 * idle_pct) / 100;
+        let c1 = (base_uptime_secs * 37) % 100;
+        let c2 = (base_idle_secs * 53) % 100;
         lines.push(format!(
-            "echo '{base_uptime_secs}.42 {}.68' > /data/local/tmp/fake_uptime",
-            base_uptime_secs * 4
+            "echo '{base_uptime_secs}.{c1:02} {base_idle_secs}.{c2:02}' > /data/local/tmp/fake_uptime"
         ));
         lines.push("chmod 644 /data/local/tmp/fake_uptime".to_string());
         lines.push("umount /proc/uptime 2>/dev/null || true".to_string());
         lines.push("mount -o bind /data/local/tmp/fake_uptime /proc/uptime 2>/dev/null || true".to_string());
         lines.push(format!(
-            "nohup sh -c 'echo $$ > /data/local/tmp/uptime_ticker.pid; u={base_uptime_secs}; while true; do sleep 10; u=$((u+10)); echo \"$u.42 $((u*4)).68\" > /data/local/tmp/fake_uptime; done' >/dev/null 2>&1 &"
+            "nohup sh -c 'echo $$ > /data/local/tmp/uptime_ticker.pid; u={base_uptime_secs}; idl={base_idle_secs}; while true; do sleep 5; u=$((u+5)); idl=$((idl+17)); c1=$(( (u*37)%100 )); c2=$(( (idl*53)%100 )); printf \"%s.%02d %s.%02d\\n\" \"$u\" \"$c1\" \"$idl\" \"$c2\" > /data/local/tmp/fake_uptime; done' >/dev/null 2>&1 &"
         ));
     } else {
         // Restore /dev/input/event* nodes wiped by redroid.common.rc early-init so virtio-multitouch works with ah-touch!
@@ -886,6 +890,8 @@ fn reapply_post_zygote_sim_props(data_root: &Path, serial: &str, phone: &phones:
     let mcc = sim.get("mcc").and_then(|v| v.as_str()).unwrap_or(def_mcc);
     let mnc = sim.get("mnc").and_then(|v| v.as_str()).unwrap_or(def_mnc);
     let iso = phone.country.to_lowercase();
+    let up = phones::resolve_phone_uptime_profile(data_root, phone);
+    let boot_epoch_ms = up.boot_epoch_sec.saturating_mul(1000);
     let script = format!(
         "#!/system/bin/sh\n\
          RP=/data/local/tmp/resetprop\n\
@@ -896,12 +902,16 @@ fn reapply_post_zygote_sim_props(data_root: &Path, serial: &str, phone: &phones:
          $RP gsm.operator.numeric '{mcc}{mnc}'\n\
          $RP gsm.sim.operator.iso-country '{iso}'\n\
          $RP gsm.operator.iso-country '{iso}'\n\
+         $RP ro.runtime.firstboot '{boot_epoch_ms}'\n\
+         $RP persist.sys.boot.reason.history 'reboot,ota,{}'\n\
+         settings put global boot_count '{}' 2>/dev/null || true\n\
          $RP ro.kernel.qemu '0'\n\
          $RP ro.boot.qemu '0'\n\
          $RP ro.kernel.android.qemud '0'\n\
          $RP --delete ro.boot.qemu.avd_name 2>/dev/null || true\n\
          $RP --delete ro.boot.qemu.gltransport.name 2>/dev/null || true\n\
-         $RP --delete init.svc.goldfish-logcat 2>/dev/null || true\n"
+         $RP --delete init.svc.goldfish-logcat 2>/dev/null || true\n",
+        up.boot_epoch_sec, up.boot_count
     );
     let local_sim = data_root.join("phones").join(&phone.id).join("apply_sim.sh");
     if let Some(parent) = local_sim.parent() {

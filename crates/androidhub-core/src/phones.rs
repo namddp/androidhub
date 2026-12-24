@@ -219,9 +219,80 @@ fn resolve_avd_system_image(platform: &str) -> (String, String, &'static str, &'
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UptimeProfile {
+    pub boot_offset_sec: u64,
+    pub mono_offset_sec: u64,
+    pub boot_epoch_sec: i64,
+    pub boot_count: u32,
+}
+
 pub fn random_uptime_days() -> i64 {
     let mut rng = rand::rng();
     rng.random_range(10..=30)
+}
+
+/// Computes a realistic, persistent uptime profile stored in `phones/<id>/device.json`.
+/// - Keeps `virtual_boot_epoch` persistent across restarts so uptime advances naturally like a real phone.
+/// - Adds organic random hours/minutes/seconds (never exact 00:00:00 midnight) and a realistic 52%-72% awake ratio.
+/// - Resets cleanly if `phone.uptime_days` was changed by the user or identity was regenerated.
+pub fn resolve_phone_uptime_profile(data_root: &Path, phone: &PhoneProfile) -> UptimeProfile {
+    let target_days = phone.uptime_days.clamp(10, 30);
+    let now = chrono::Utc::now().timestamp();
+    let dir = data_root.join("phones").join(&phone.id);
+    let dev_path = dir.join("device.json");
+
+    let mut obj = std::fs::read_to_string(&dev_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Map<String, Value>>(&s).ok())
+        .unwrap_or_default();
+
+    let stored_target = obj.get("uptime_days_target").and_then(|v| v.as_i64());
+    let stored_boot_epoch = obj.get("virtual_boot_epoch").and_then(|v| v.as_i64());
+    let stored_ratio = obj.get("awake_ratio_pct").and_then(|v| v.as_u64());
+    let stored_boot_count = obj.get("boot_count").and_then(|v| v.as_u64());
+
+    let reuse = match (stored_target, stored_boot_epoch) {
+        (Some(t), Some(ep)) if t == target_days => {
+            let elapsed = now.saturating_sub(ep);
+            elapsed >= 10 * 86400 && elapsed <= 45 * 86400
+        }
+        _ => false,
+    };
+
+    let (boot_epoch_sec, awake_ratio_pct, boot_count) = if reuse {
+        (
+            stored_boot_epoch.unwrap(),
+            stored_ratio.unwrap_or(62).clamp(52, 72),
+            stored_boot_count.unwrap_or(14).clamp(6, 48) as u32,
+        )
+    } else {
+        let mut rng = rand::rng();
+        let extra_hms: i64 = rng.random_range(1847..=82753);
+        let ep = now.saturating_sub(target_days * 86400 + extra_hms);
+        let ratio: u64 = rng.random_range(52..=72);
+        let bcount: u32 = rng.random_range(9..=36);
+        obj.insert("uptime_days_target".into(), json!(target_days));
+        obj.insert("virtual_boot_epoch".into(), json!(ep));
+        obj.insert("awake_ratio_pct".into(), json!(ratio));
+        obj.insert("boot_count".into(), json!(bcount));
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let _ = std::fs::write(
+                &dev_path,
+                serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or_default(),
+            );
+        }
+        (ep, ratio, bcount)
+    };
+
+    let boot_offset_sec = now.saturating_sub(boot_epoch_sec).max(10 * 86400) as u64;
+    let mono_offset_sec = ((boot_offset_sec * awake_ratio_pct) / 100).max(3600);
+    UptimeProfile {
+        boot_offset_sec,
+        mono_offset_sec,
+        boot_epoch_sec,
+        boot_count,
+    }
 }
 
 pub fn list_phones(conn: &Connection) -> Result<Vec<PhoneProfile>, String> {
@@ -421,14 +492,26 @@ pub fn generate_phone_identity(conn: &Connection, data_root: &Path, phone: &Phon
     let dir = data_root.join("phones").join(&phone.id);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 
+    let target_days = phone.uptime_days.clamp(10, 30);
+    let extra_hms: i64 = rng.random_range(1847..=82753);
+    let virtual_boot_epoch = chrono::Utc::now()
+        .timestamp()
+        .saturating_sub(target_days * 86400 + extra_hms);
+    let awake_ratio_pct: u64 = rng.random_range(52..=72);
+    let boot_count: u32 = rng.random_range(9..=36);
+
     let device_json = json!({
-        "version": 1,
+        "version": 2,
         "source": "seed",
         "serial": serial,
         "mac": mac,
         "preset": phone.preset,
         "arm_mode": phone.arm_mode,
-        "uptime_days": phone.uptime_days,
+        "uptime_days": target_days,
+        "uptime_days_target": target_days,
+        "virtual_boot_epoch": virtual_boot_epoch,
+        "awake_ratio_pct": awake_ratio_pct,
+        "boot_count": boot_count,
     });
     let modem_json = json!({
         "imei": imei,
@@ -675,8 +758,8 @@ pub fn start_phone_process_with_proxy(
             } else {
                 None
             };
-            let uptime_offset = (phone.uptime_days.clamp(10, 30) as u64) * 86400;
-            let args = qemu_runner::build_qemu_launch_args_with_luks(
+            let up = resolve_phone_uptime_profile(data_root, phone);
+            let args = qemu_runner::build_qemu_launch_args_full(
                 &pack_dir,
                 &phone_dir,
                 adb_port,
@@ -684,7 +767,8 @@ pub fn start_phone_process_with_proxy(
                 &phone.preset,
                 dev_serial,
                 dev_mac,
-                uptime_offset,
+                up.boot_offset_sec,
+                up.mono_offset_sec,
                 if luks_pipe.is_some() { Some(luks_path.as_path()) } else { None },
                 luks_pipe.as_deref(),
             );
@@ -802,4 +886,62 @@ pub fn stop_phone_process(
     }
     let conn = db.lock().unwrap();
     set_phone_state(&conn, &phone.id, "stopped")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistent_uptime_profile_is_organic_and_stable_across_restarts() {
+        let tmp = std::env::temp_dir().join(format!("ah_up_test_{}", Uuid::new_v4().simple()));
+        let mut phone = PhoneProfile {
+            id: "test-phone-uptime".into(),
+            name: "Test".into(),
+            preset: "poco-f6".into(),
+            platform: "android14-qemu".into(),
+            runtime: "qemu-redroid".into(),
+            adb_serial: String::new(),
+            country: "JP".into(),
+            locale: "ja-JP".into(),
+            timezone: "Asia/Tokyo".into(),
+            carrier: "NTT DOCOMO".into(),
+            proxy: String::new(),
+            state: "stopped".into(),
+            muted: false,
+            rest_mode: false,
+            folder: String::new(),
+            tags: "[]".into(),
+            notes: String::new(),
+            gps_lat: 35.67,
+            gps_lon: 139.65,
+            sim_json: "{}".into(),
+            proxy_rotation: "[]".into(),
+            arm_mode: "ndk-arm64".into(),
+            uptime_days: 18,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+
+        let p1 = resolve_phone_uptime_profile(&tmp, &phone);
+        assert!(p1.boot_offset_sec > 18 * 86400);
+        assert!(p1.boot_offset_sec % 86400 != 0);
+        assert!(p1.mono_offset_sec < p1.boot_offset_sec);
+        assert!(p1.mono_offset_sec * 100 / p1.boot_offset_sec >= 51);
+        assert!(p1.mono_offset_sec * 100 / p1.boot_offset_sec <= 73);
+        assert!(p1.boot_count >= 9 && p1.boot_count <= 36);
+
+        // Second start preserves exact same virtual_boot_epoch
+        let p2 = resolve_phone_uptime_profile(&tmp, &phone);
+        assert_eq!(p1.boot_epoch_sec, p2.boot_epoch_sec);
+        assert_eq!(p1.boot_count, p2.boot_count);
+
+        // Changing uptime_days regenerates virtual_boot_epoch to match new target
+        phone.uptime_days = 25;
+        let p3 = resolve_phone_uptime_profile(&tmp, &phone);
+        assert!(p3.boot_offset_sec >= 25 * 86400);
+        assert_ne!(p3.boot_epoch_sec, p1.boot_epoch_sec);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

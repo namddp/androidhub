@@ -1,8 +1,10 @@
 From: AndroidHub Open-Source Kernel Kit <opensource@androidhub.local>
-Subject: [PATCH] androidhub: verified Linux 6.6.63 uptime/btime/CLOCK_BOOTTIME & ARMv8 cpuinfo cloak
+Subject: [PATCH] androidhub: full timekeeper CLOCK_BOOTTIME/CLOCK_MONOTONIC/vDSO/sysinfo/btime uptime & ARMv8 cpuinfo cloak
 
 Verified against upstream Linux v6.6.63 via git apply --check:
-  - androidhub.boot_offset_sec=<seconds>  Shifts /proc/uptime, /proc/stat btime, and userspace CLOCK_BOOTTIME
+  - androidhub.boot_offset_sec=<seconds>  Shifts real kernel timekeeper CLOCK_BOOTTIME at timekeeping_init()
+  - androidhub.mono_offset_sec=<seconds>  Shifts CLOCK_MONOTONIC & CLOCK_MONOTONIC_RAW (realistic awake/sleep ratio)
+  - Organic CPU idle ratio (83%-91% of awake time across online cores) in /proc/uptime
   - androidhub.mask_x86=1                 Masks x86_64 /proc/cpuinfo as ARMv8 (NDK-safe features)
 
 ---
@@ -46,71 +48,104 @@ index 31c0e68..d268312 100644
  	seq_printf(m, "processor\t: %u\n"
  		   "vendor_id\t: %s\n"
  		   "cpu family\t: %d\n"
-diff --git a/fs/proc/stat.c b/fs/proc/stat.c
-index da60956..7e7cdcb 100644
---- a/fs/proc/stat.c
-+++ b/fs/proc/stat.c
-@@ -95,6 +95,11 @@ static int show_stat(struct seq_file *p, void *v)
- 	getboottime64(&boottime);
- 	/* shift boot timestamp according to the timens offset */
- 	timens_sub_boottime(&boottime);
-+	{
-+		extern unsigned long ah_boot_offset_sec;
-+		if (boottime.tv_sec > (time64_t)ah_boot_offset_sec)
-+			boottime.tv_sec -= (time64_t)ah_boot_offset_sec;
-+	}
- 
- 	for_each_possible_cpu(i) {
- 		struct kernel_cpustat kcpustat;
 diff --git a/fs/proc/uptime.c b/fs/proc/uptime.c
-index b5343d2..7cece1d 100644
+index b5343d2..10be40e 100644
 --- a/fs/proc/uptime.c
 +++ b/fs/proc/uptime.c
-@@ -7,8 +7,20 @@
- #include <linux/time.h>
- #include <linux/time_namespace.h>
- #include <linux/kernel_stat.h>
-+#include <linux/export.h>
- #include "internal.h"
+@@ -29,6 +29,18 @@ static int uptime_proc_show(struct seq_file *m, void *v)
+ 	timens_add_boottime(&uptime);
+ 
+ 	idle.tv_sec = div_u64_rem(idle_nsec, NSEC_PER_SEC, &rem);
++	{
++		extern unsigned long ah_boot_offset_sec;
++		extern unsigned long ah_mono_offset_sec;
++		if (ah_boot_offset_sec > 0) {
++			unsigned long awake = ah_mono_offset_sec;
++			unsigned long idle_pct;
++			if (awake == 0 || awake > ah_boot_offset_sec)
++				awake = (ah_boot_offset_sec * 62UL) / 100UL;
++			idle_pct = 83UL + (ah_boot_offset_sec % 9UL);
++			idle.tv_sec += (time64_t)((awake * num_online_cpus() * idle_pct) / 100UL);
++		}
++	}
+ 	idle.tv_nsec = rem;
+ 	seq_printf(m, "%lu.%02lu %lu.%02lu\n",
+ 			(unsigned long) uptime.tv_sec,
+diff --git a/kernel/time/timekeeping.c b/kernel/time/timekeeping.c
+index 11b7000..7f22341 100644
+--- a/kernel/time/timekeeping.c
++++ b/kernel/time/timekeeping.c
+@@ -24,6 +24,7 @@
+ #include <linux/compiler.h>
+ #include <linux/audit.h>
+ #include <linux/random.h>
++#include <linux/kstrtox.h>
+ 
+ #include "tick-internal.h"
+ #include "ntp_internal.h"
+@@ -43,6 +44,28 @@ enum timekeeping_adv_mode {
+ 
+ DEFINE_RAW_SPINLOCK(timekeeper_lock);
  
 +unsigned long ah_boot_offset_sec;
 +EXPORT_SYMBOL_GPL(ah_boot_offset_sec);
 +
++unsigned long ah_mono_offset_sec;
++EXPORT_SYMBOL_GPL(ah_mono_offset_sec);
++
 +static int __init ah_parse_boot_offset(char *str)
 +{
-+	if (kstrtoul(str, 10, &ah_boot_offset_sec))
++	if (!str || kstrtoul(str, 10, &ah_boot_offset_sec))
 +		ah_boot_offset_sec = 0;
-+	return 1;
++	return 0;
 +}
-+__setup("androidhub.boot_offset_sec=", ah_parse_boot_offset);
++early_param("androidhub.boot_offset_sec", ah_parse_boot_offset);
 +
- static int uptime_proc_show(struct seq_file *m, void *v)
- {
- 	struct timespec64 uptime;
-@@ -27,8 +39,10 @@ static int uptime_proc_show(struct seq_file *m, void *v)
- 
- 	ktime_get_boottime_ts64(&uptime);
- 	timens_add_boottime(&uptime);
-+	uptime.tv_sec += (time64_t)ah_boot_offset_sec;
- 
- 	idle.tv_sec = div_u64_rem(idle_nsec, NSEC_PER_SEC, &rem);
-+	idle.tv_sec += (time64_t)(ah_boot_offset_sec * num_online_cpus());
- 	idle.tv_nsec = rem;
- 	seq_printf(m, "%lu.%02lu %lu.%02lu\n",
- 			(unsigned long) uptime.tv_sec,
-diff --git a/kernel/time/posix-timers.c b/kernel/time/posix-timers.c
-index b924f0f..c1d123d 100644
---- a/kernel/time/posix-timers.c
-+++ b/kernel/time/posix-timers.c
-@@ -192,8 +192,11 @@ static int posix_get_coarse_res(const clockid_t which_clock, struct timespec64 *
- 
- static int posix_get_boottime_timespec(const clockid_t which_clock, struct timespec64 *tp)
- {
-+	extern unsigned long ah_boot_offset_sec;
++static int __init ah_parse_mono_offset(char *str)
++{
++	if (!str || kstrtoul(str, 10, &ah_mono_offset_sec))
++		ah_mono_offset_sec = 0;
++	return 0;
++}
++early_param("androidhub.mono_offset_sec", ah_parse_mono_offset);
 +
- 	ktime_get_boottime_ts64(tp);
- 	timens_add_boottime(tp);
-+	tp->tv_sec += (time64_t)ah_boot_offset_sec;
- 	return 0;
- }
+ /*
+  * The most important data for readout fits into a single 64 byte
+  * cache line.
+@@ -1635,6 +1658,8 @@ void __init timekeeping_init(void)
+ 	struct timekeeper *tk = &tk_core.timekeeper;
+ 	struct clocksource *clock;
+ 	unsigned long flags;
++	unsigned long ah_mono_off = 0;
++	unsigned long ah_sleep_off = 0;
+ 
+ 	read_persistent_wall_and_boot_offset(&wall_time, &boot_offset);
+ 	if (timespec64_valid_settod(&wall_time) &&
+@@ -1648,6 +1673,14 @@ void __init timekeeping_init(void)
+ 	if (timespec64_compare(&wall_time, &boot_offset) < 0)
+ 		boot_offset = (struct timespec64){0};
+ 
++	if (ah_boot_offset_sec > 0 && wall_time.tv_sec > (time64_t)ah_boot_offset_sec) {
++		ah_mono_off = ah_mono_offset_sec;
++		if (ah_mono_off == 0 || ah_mono_off > ah_boot_offset_sec)
++			ah_mono_off = (ah_boot_offset_sec * 62UL) / 100UL;
++		ah_sleep_off = ah_boot_offset_sec - ah_mono_off;
++		boot_offset.tv_sec += (time64_t)ah_mono_off;
++	}
++
+ 	/*
+ 	 * We want set wall_to_mono, so the following is true:
+ 	 * wall time + wall_to_mono = boot time
+@@ -1664,9 +1697,11 @@ void __init timekeeping_init(void)
+ 	tk_setup_internals(tk, clock);
+ 
+ 	tk_set_xtime(tk, &wall_time);
+-	tk->raw_sec = 0;
++	tk->raw_sec = ah_mono_off;
+ 
+ 	tk_set_wall_to_mono(tk, wall_to_mono);
++	if (ah_sleep_off > 0)
++		tk_update_sleep_time(tk, ktime_set(ah_sleep_off, 0));
+ 
+ 	timekeeping_update(tk, TK_MIRROR | TK_CLOCK_WAS_SET);
  

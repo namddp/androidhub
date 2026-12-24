@@ -230,6 +230,46 @@ poweroff -f || true
 """
 
 
+INNER_KERNEL_ONLY_SH = r"""#!/usr/bin/env bash
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+HOST="http://10.0.2.2:28990"
+
+echo "=== [AH-KERNEL-ONLY 1/4] Expanding root disk & installing kernel build tools ==="
+apt-get update -qq
+apt-get install -y -qq cloud-guest-utils e2fsprogs curl \
+  build-essential bc bison flex libssl-dev libelf-dev tar xz-utils gzip
+growpart /dev/vda 1 || true
+resize2fs /dev/vda1 || true
+
+mkdir -p /root/build
+cd /root/build
+
+echo "=== [AH-KERNEL-ONLY 2/4] Downloading & patching Linux 6.6.63 ==="
+curl -fsSL "${HOST}/patch" -o /root/build/ah.patch
+curl -fsSL "${HOST}/fragment" -o /root/build/ah.fragment
+curl -fsSLO https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.63.tar.xz
+tar -xf linux-6.6.63.tar.xz
+cd linux-6.6.63
+patch -p1 < /root/build/ah.patch
+
+echo "=== [AH-KERNEL-ONLY 3/4] Configuring & compiling Linux 6.6.63 bzImage (-j$(nproc)) ==="
+make x86_64_defconfig
+scripts/kconfig/merge_config.sh -m .config /root/build/ah.fragment
+make olddefconfig
+make -j"$(nproc)" bzImage
+ls -lh arch/x86/boot/bzImage
+
+echo "=== [AH-KERNEL-ONLY 4/4] Streaming bzImage to Windows host ==="
+gzip -1 -c arch/x86/boot/bzImage | curl -fsS -X PUT -T - "${HOST}/upload-gz/bzImage"
+echo "=== AH_BUILD_COMPLETE ==="
+sync
+poweroff -f || true
+"""
+
+KERNEL_ONLY_MODE = False
+
+
 class BuilderHTTPHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         print(f"[HTTP] {fmt % args}", flush=True)
@@ -240,7 +280,8 @@ class BuilderHTTPHandler(http.server.BaseHTTPRequestHandler):
         elif self.path == "/fragment":
             data = (REPO_KERNEL_DIR / "androidhub_kernel.fragment").read_bytes()
         elif self.path == "/inner_build.sh":
-            data = INNER_BUILD_SH.replace("\r\n", "\n").encode("utf-8")
+            src = INNER_KERNEL_ONLY_SH if KERNEL_ONLY_MODE else INNER_BUILD_SH
+            data = src.replace("\r\n", "\n").encode("utf-8")
         else:
             self.send_response(404)
             self.end_headers()
@@ -313,6 +354,8 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 def main():
+    global KERNEL_ONLY_MODE
+    KERNEL_ONLY_MODE = "--kernel-only" in sys.argv
     if not BASE_IMG.exists():
         print(f"[ERR] Missing base image: {BASE_IMG}", file=sys.stderr)
         sys.exit(1)

@@ -474,8 +474,6 @@ pub fn adb_device_info(serial: &str) -> Result<DeviceInfo, String> {
     let raw = adb_shell_timeout(
         serial,
         &[
-            "sh",
-            "-c",
             "echo M=$(getprop ro.product.manufacturer); echo O=$(getprop ro.product.model); echo R=$(getprop ro.build.version.release); echo S=$(getprop ro.build.version.sdk); echo W=$(wm size | tail -n 1); echo B=$(dumpsys battery | grep level | head -n 1); echo U=$(uptime -p 2>/dev/null || uptime)",
         ],
         10,
