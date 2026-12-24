@@ -160,10 +160,62 @@ pub fn list_sim_carriers() -> Value {
 }
 
 pub fn normalize_avd_platform(platform: &str) -> &'static str {
-    if platform == "android-37.0" {
-        "android-37.0"
+    match platform.trim().to_ascii_lowercase().as_str() {
+        "android-34" | "android14" | "34" => "android-34",
+        "android-36" | "android16" | "36" => "android-36",
+        "android-37.0" | "android-37" | "37" => "android-37.0",
+        _ => "android-35",
+    }
+}
+
+fn resolve_avd_system_image(platform: &str) -> (String, String, &'static str, &'static str, &'static str) {
+    let norm = normalize_avd_platform(platform);
+    let sdk = adb::find_android_sdk();
+    let probe = |api: &str| -> Option<(String, String, &'static str, &'static str, &'static str)> {
+        let root = sdk.as_ref()?.join("system-images").join(api);
+        if root.join("google_apis").join("x86_64").exists() {
+            return Some((
+                api.to_string(),
+                format!("system-images\\{api}\\google_apis\\x86_64\\"),
+                "google_apis",
+                "Google APIs",
+                "no",
+            ));
+        }
+        if root.join("google_apis_playstore").join("x86_64").exists() {
+            return Some((
+                api.to_string(),
+                format!("system-images\\{api}\\google_apis_playstore\\x86_64\\"),
+                "google_apis_playstore",
+                "Google Play",
+                "yes",
+            ));
+        }
+        None
+    };
+
+    if let Some(found) = probe(norm) {
+        return found;
+    }
+    if let Some(found) = probe("android-35") {
+        return found;
+    }
+    if norm == "android-37.0" {
+        (
+            "android-37.0".into(),
+            "system-images\\android-37.0\\google_apis_playstore\\x86_64\\".into(),
+            "google_apis_playstore",
+            "Google Play",
+            "yes",
+        )
     } else {
-        "android-35"
+        (
+            norm.into(),
+            format!("system-images\\{norm}\\google_apis\\x86_64\\"),
+            "google_apis",
+            "Google APIs",
+            "no",
+        )
     }
 }
 
@@ -461,23 +513,7 @@ pub fn create_isolated_avd(phone_id: &str, preset: &str, platform: &str) -> Resu
         .trim_start_matches("\\\\?\\")
         .to_string();
 
-    let (target, sysdir, tag_id, tag_display, playstore) = if normalize_avd_platform(platform) == "android-37.0" {
-        (
-            "android-37.0",
-            "system-images\\android-37.0\\google_apis_playstore\\x86_64\\",
-            "google_apis_playstore",
-            "Google Play",
-            "yes",
-        )
-    } else {
-        (
-            "android-35",
-            "system-images\\android-35\\google_apis\\x86_64\\",
-            "google_apis",
-            "Google APIs",
-            "no",
-        )
-    };
+    let (target, sysdir, tag_id, tag_display, playstore) = resolve_avd_system_image(platform);
 
     let ini_path = avd_base.join(format!("{avd_name}.ini"));
     let ini_content = format!("avd.ini.encoding=UTF-8\npath={dir_str}\ntarget={target}\n");
@@ -619,7 +655,7 @@ pub fn start_phone_process_with_proxy(
                     let conn = db.lock().unwrap();
                     qemu_runner::get_or_create_luks_passphrase(&conn).ok()
                 };
-                pass.and_then(|p| qemu_runner::spawn_luks_secret_pipe(&p).ok())
+                pass.and_then(|p| qemu_runner::spawn_luks_secret_pipe_with_retries(&p, 2, 25).ok())
             } else {
                 None
             };

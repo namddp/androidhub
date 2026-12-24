@@ -391,6 +391,8 @@ pub fn update_proxy_check_result(conn: &Connection, id: &str, res: &ProxyCheckRe
     );
 }
 
+/// Builds a multi-protocol sing-box 1.12+ config (`http`, `socks5`, `ss`/shadowsocks with multiplex,
+/// `vless`, `trojan`) with remote DNS routed through proxy and UDP/QUIC port-443 leak blocking.
 pub fn build_singbox_config(
     out_path: &Path,
     inbound_port: u16,
@@ -400,24 +402,130 @@ pub fn build_singbox_config(
     username: &str,
     password: &str,
 ) -> Result<(), String> {
-    let outbound = if server.trim().is_empty() {
+    let cfg = build_singbox_config_json(
+        inbound_port,
+        protocol,
+        server,
+        server_port,
+        username,
+        password,
+        None,
+    );
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(out_path, serde_json::to_string_pretty(&cfg).unwrap())
+        .map_err(|e| e.to_string())
+}
+
+pub fn build_singbox_config_json(
+    inbound_port: u16,
+    protocol: &str,
+    server: &str,
+    server_port: u16,
+    username: &str,
+    password: &str,
+    extra_sni: Option<&str>,
+) -> Value {
+    let proto = protocol.trim().to_ascii_lowercase();
+    let has_server = !server.trim().is_empty() && server_port > 0;
+    let outbound = if !has_server {
         json!({ "type": "direct", "tag": "proxy" })
     } else {
-        let mut obj = json!({
-            "type": if protocol == "socks5" { "socks" } else { "http" },
-            "tag": "proxy",
-            "server": server,
-            "server_port": server_port,
-        });
-        if !username.is_empty() {
-            obj["username"] = json!(username);
-            obj["password"] = json!(password);
+        match proto.as_str() {
+            "ss" | "shadowsocks" => {
+                let method = if username.trim().is_empty() {
+                    "aes-256-gcm"
+                } else {
+                    username.trim()
+                };
+                json!({
+                    "type": "shadowsocks",
+                    "tag": "proxy",
+                    "server": server,
+                    "server_port": server_port,
+                    "method": method,
+                    "password": password,
+                    "multiplex": {
+                        "enabled": true,
+                        "protocol": "h2mux",
+                        "max_connections": 4
+                    }
+                })
+            }
+            "vless" => {
+                let sni = extra_sni.filter(|s| !s.is_empty()).unwrap_or(server);
+                json!({
+                    "type": "vless",
+                    "tag": "proxy",
+                    "server": server,
+                    "server_port": server_port,
+                    "uuid": if !username.is_empty() { username } else { password },
+                    "tls": {
+                        "enabled": true,
+                        "server_name": sni,
+                        "insecure": false
+                    }
+                })
+            }
+            "trojan" => {
+                let sni = extra_sni.filter(|s| !s.is_empty()).unwrap_or(server);
+                json!({
+                    "type": "trojan",
+                    "tag": "proxy",
+                    "server": server,
+                    "server_port": server_port,
+                    "password": if !password.is_empty() { password } else { username },
+                    "tls": {
+                        "enabled": true,
+                        "server_name": sni,
+                        "insecure": false
+                    }
+                })
+            }
+            "socks5" | "socks" => {
+                let mut obj = json!({
+                    "type": "socks",
+                    "tag": "proxy",
+                    "server": server,
+                    "server_port": server_port,
+                    "version": "5",
+                });
+                if !username.is_empty() {
+                    obj["username"] = json!(username);
+                    obj["password"] = json!(password);
+                }
+                obj
+            }
+            _ => {
+                let mut obj = json!({
+                    "type": "http",
+                    "tag": "proxy",
+                    "server": server,
+                    "server_port": server_port,
+                });
+                if !username.is_empty() {
+                    obj["username"] = json!(username);
+                    obj["password"] = json!(password);
+                }
+                obj
+            }
         }
-        obj
     };
 
-    let cfg = json!({
+    let mut cfg = json!({
         "log": { "level": "warn" },
+        "dns": {
+            "servers": [
+                {
+                    "type": "udp",
+                    "tag": "remote-dns",
+                    "server": "1.1.1.1",
+                    "detour": "proxy"
+                }
+            ],
+            "strategy": "ipv4_only"
+        },
         "inbounds": [
             {
                 "type": "mixed",
@@ -429,12 +537,17 @@ pub fn build_singbox_config(
         "outbounds": [
             outbound,
             { "type": "direct", "tag": "direct" }
-        ]
+        ],
+        "route": {
+            "final": "proxy",
+            "rules": [
+                { "protocol": "dns", "action": "hijack-dns" },
+                { "network": "udp", "port": 443, "action": "reject" }
+            ]
+        }
     });
-
-    if let Some(parent) = out_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    if !has_server {
+        cfg["dns"]["servers"][0]["detour"] = json!("direct");
     }
-    std::fs::write(out_path, serde_json::to_string_pretty(&cfg).unwrap())
-        .map_err(|e| e.to_string())
+    cfg
 }

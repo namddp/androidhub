@@ -32,6 +32,7 @@ pub struct ProfileAutomationInfo {
     pub http_endpoint: String,
     pub ws_endpoint: String,
     pub page_ws_endpoint: String,
+    pub human_ws_endpoint: String,
     pub browser: String,
     pub window_hidden: bool,
 }
@@ -157,6 +158,8 @@ pub fn start_profile_process(
     cmd.arg(format!("--user-data-dir={}", user_data.display()))
         .arg(format!("--remote-debugging-port={cdp_port}"))
         .arg("--remote-allow-origins=*")
+        .arg("--disable-blink-features=AutomationControlled")
+        .arg("--disable-infobars")
         .arg("--no-first-run")
         .arg("--no-default-browser-check");
     if profile.window_hidden {
@@ -171,6 +174,17 @@ pub fn start_profile_process(
     running_map.insert(profile.id.clone(), child.id());
     running_cdp.insert(profile.id.clone(), cdp_port);
     set_profile_state(conn, &profile.id, "running")?;
+
+    // Best-effort live stealth injection right after CDP comes online
+    let stealth_port = cdp_port;
+    std::thread::spawn(move || {
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(350));
+            if apply_cdp_stealth(stealth_port, None, None).is_ok() {
+                break;
+            }
+        }
+    });
     Ok(cdp_port)
 }
 
@@ -237,6 +251,7 @@ pub fn get_profile_automation(
         http_endpoint: format!("http://127.0.0.1:{cdp_port}"),
         ws_endpoint,
         page_ws_endpoint,
+        human_ws_endpoint: format!("http://127.0.0.1:51790/v1/profiles/{profile_id}/browser"),
         browser,
         window_hidden,
     })
@@ -469,6 +484,212 @@ pub fn cdp_set_cookies(cdp_port: u16, cookies: Vec<Value>) -> Result<usize, Stri
     let count = cookies.len();
     let _ = cdp_ws_command(cdp_port, &path, "Storage.setCookies", json!({ "cookies": cookies }))?;
     Ok(count)
+}
+
+/// Injects anti-detect fingerprint stealth script + optional timezone/locale override over live CDP.
+pub fn apply_cdp_stealth(
+    cdp_port: u16,
+    timezone: Option<&str>,
+    locale: Option<&str>,
+) -> Result<Value, String> {
+    let path = active_page_ws_path(cdp_port)?;
+    let stealth_js = r#"
+        (() => {
+          try {
+            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+            if (!window.chrome) { window.chrome = { runtime: {} }; }
+            const getParam = WebGLRenderingContext.prototype.getParameter;
+            WebGLRenderingContext.prototype.getParameter = function(p) {
+              if (p === 37445) return 'Google Inc. (NVIDIA)';
+              if (p === 37446) return 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)';
+              return getParam.apply(this, arguments);
+            };
+          } catch (_) {}
+        })();
+    "#;
+    let _ = cdp_ws_command(
+        cdp_port,
+        &path,
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({ "source": stealth_js }),
+    )?;
+    let _ = cdp_ws_command(
+        cdp_port,
+        &path,
+        "Runtime.evaluate",
+        json!({ "expression": stealth_js }),
+    );
+    if let Some(tz) = timezone.filter(|s| !s.trim().is_empty()) {
+        let _ = cdp_ws_command(
+            cdp_port,
+            &path,
+            "Emulation.setTimezoneOverride",
+            json!({ "timezoneId": tz }),
+        );
+    }
+    if let Some(loc) = locale.filter(|s| !s.trim().is_empty()) {
+        let _ = cdp_ws_command(
+            cdp_port,
+            &path,
+            "Emulation.setLocaleOverride",
+            json!({ "locale": loc }),
+        );
+    }
+    Ok(json!({ "stealth_applied": true, "timezone": timezone, "locale": locale }))
+}
+
+/// Real Win32 window visibility/state control for a running Chromium profile (walks full PID tree).
+#[cfg(windows)]
+pub fn control_profile_window(root_pid: u32, action: &str) -> Result<usize, String> {
+    use std::collections::HashSet;
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, GetWindowThreadProcessId, SetForegroundWindow,
+        ShowWindow, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    };
+
+    // Collect root_pid + all descendant Chrome/Edge processes
+    let mut pids = HashSet::new();
+    pids.insert(root_pid);
+    unsafe {
+        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut pairs = Vec::new();
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snap, &mut entry).is_ok() {
+                loop {
+                    pairs.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                    if Process32NextW(snap, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = windows::Win32::Foundation::CloseHandle(snap);
+            for _ in 0..4 {
+                let mut added = false;
+                for (pid, ppid) in &pairs {
+                    if pids.contains(ppid) && pids.insert(*pid) {
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+        }
+    }
+
+    struct Ctx {
+        pids: HashSet<u32>,
+        handles: Vec<HWND>,
+    }
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        let mut wpid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut wpid));
+        if ctx.pids.contains(&wpid) && GetWindowTextLengthW(hwnd) > 0 {
+            ctx.handles.push(hwnd);
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        pids,
+        handles: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+
+    let act = action.trim().to_ascii_lowercase();
+    let mut affected = 0usize;
+    for hwnd in ctx.handles {
+        unsafe {
+            match act.as_str() {
+                "hide" => {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                "show" => {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+                "minimize" => {
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                }
+                "restore" => {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                "focus" => {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                _ => return Err(format!("Hành động cửa sổ không hỗ trợ: {action}")),
+            }
+        }
+        affected += 1;
+    }
+    Ok(affected)
+}
+
+#[cfg(not(windows))]
+pub fn control_profile_window(_root_pid: u32, _action: &str) -> Result<usize, String> {
+    Err("Chỉ hỗ trợ điều khiển cửa sổ Win32 trên Windows".into())
+}
+
+/// Restores a Browser Profile directory from its latest (or specified) backup ZIP safely.
+pub fn restore_profile_zip(
+    conn: &Connection,
+    data_root: &Path,
+    id: &str,
+    backup_path: Option<&str>,
+) -> Result<usize, String> {
+    let zip_path = match backup_path.filter(|s| !s.trim().is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => {
+            let latest: String = conn
+                .query_row(
+                    "SELECT file_path FROM backups WHERE profile_id = ?1 ORDER BY created_at DESC LIMIT 1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .map_err(|_| "Chưa có bản sao lưu (backup) nào cho hồ sơ này.".to_string())?;
+            PathBuf::from(latest)
+        }
+    };
+    if !zip_path.exists() {
+        return Err(format!("Không tìm thấy file backup: {}", zip_path.display()));
+    }
+    let dst_dir = data_root.join("profiles").join(id);
+    std::fs::create_dir_all(&dst_dir).map_err(|e| e.to_string())?;
+
+    let file = std::fs::File::open(&zip_path).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let mut restored = 0usize;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let Some(enclosed) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            continue;
+        };
+        let out_path = dst_dir.join(enclosed);
+        if entry.is_dir() {
+            let _ = std::fs::create_dir_all(&out_path);
+        } else {
+            if let Some(parent) = out_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(mut out_f) = std::fs::File::create(&out_path) {
+                let _ = std::io::copy(&mut entry, &mut out_f);
+                restored += 1;
+            }
+        }
+    }
+    Ok(restored)
 }
 
 /// Transfers cookies safely: uses live CDP `Storage.getCookies/setCookies` when both profiles are running

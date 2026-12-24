@@ -67,14 +67,19 @@ async fn profile_stop(state: State<'_, AppState>, id: String) -> Result<(), Stri
 
 #[tauri::command]
 fn profile_toggle_hidden(state: State<AppState>, id: String, hidden: bool) -> Result<(), String> {
-    let conn = state.db.lock().unwrap();
-    profiles::set_profile_hidden(&conn, &id, hidden)?;
-    db::log_event(
-        &conn,
-        "INFO",
-        "profile",
-        &format!("Set profile {id} headless/hidden = {hidden}"),
-    );
+    {
+        let conn = state.db.lock().unwrap();
+        profiles::set_profile_hidden(&conn, &id, hidden)?;
+        db::log_event(
+            &conn,
+            "INFO",
+            "profile",
+            &format!("Set profile {id} headless/hidden = {hidden}"),
+        );
+    }
+    if let Some(pid) = state.running_profiles.lock().unwrap().get(&id).copied() {
+        let _ = profiles::control_profile_window(pid, if hidden { "hide" } else { "show" });
+    }
     Ok(())
 }
 

@@ -161,6 +161,18 @@ pub fn mcp_tool_definitions() -> Value {
             }
         },
         {
+            "name": "human_text",
+            "description": "Type text on a running Android phone with organic human per-character typing cadence",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "text": { "type": "string" }
+                },
+                "required": ["id", "text"]
+            }
+        },
+        {
             "name": "adb_open_url",
             "description": "Open a URL on a running Android phone",
             "inputSchema": {
@@ -293,6 +305,64 @@ pub fn mcp_tool_definitions() -> Value {
                     "expression": { "type": "string" }
                 },
                 "required": ["id", "expression"]
+            }
+        },
+        {
+            "name": "browser_click",
+            "description": "Click at (x, y) inside a running Browser Profile via live CDP WebSocket",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" }
+                },
+                "required": ["id", "x", "y"]
+            }
+        },
+        {
+            "name": "browser_type",
+            "description": "Insert text into the active input of a running Browser Profile via live CDP WebSocket",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "text": { "type": "string" }
+                },
+                "required": ["id", "text"]
+            }
+        },
+        {
+            "name": "browser_scroll",
+            "description": "Scroll a running Browser Profile smoothly in human wheel chunks via live CDP WebSocket",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "delta_y": { "type": "number" }
+                },
+                "required": ["id", "delta_y"]
+            }
+        },
+        {
+            "name": "browser_get_cookies",
+            "description": "Read live decrypted cookies from a running Browser Profile via CDP Storage.getCookies",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "browser_set_window",
+            "description": "Show, hide, minimize, restore, or focus a running Browser Profile window via Win32",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["show", "hide", "minimize", "restore", "focus"] }
+                },
+                "required": ["id", "action"]
             }
         },
         {
@@ -518,6 +588,13 @@ fn call_tool(state: &AppState, name: &str, args: &Value) -> Result<Value, String
             adb::adb_open_url(&serial, &url)?;
             Ok(json!({ "ok": true }))
         }
+        "human_text" => {
+            let id = id_arg("id")?;
+            let text = id_arg("text")?;
+            let serial = resolve_phone_serial_lockfree(state, &id)?;
+            let count = human_touch::human_text(&serial, &text)?;
+            Ok(json!({ "ok": true, "typed_chars": count }))
+        }
         "adb_open_app" => {
             let id = id_arg("id")?;
             let pkg = id_arg("package")?;
@@ -662,6 +739,75 @@ fn call_tool(state: &AppState, name: &str, args: &Value) -> Result<Value, String
             let res = profiles::cdp_evaluate(port, &expr)?;
             Ok(json!({ "ok": true, "result": res }))
         }
+        "browser_click" => {
+            let id = id_arg("id")?;
+            let x = args.get("x").and_then(|v| v.as_f64()).ok_or("Thiếu x")?;
+            let y = args.get("y").and_then(|v| v.as_f64()).ok_or("Thiếu y")?;
+            let port = state
+                .running_profile_cdp
+                .lock()
+                .unwrap()
+                .get(&id)
+                .copied()
+                .ok_or_else(|| "Hồ sơ trình duyệt chưa mở.".to_string())?;
+            let res = profiles::cdp_click(port, x, y)?;
+            Ok(json!({ "ok": true, "result": res }))
+        }
+        "browser_type" => {
+            let id = id_arg("id")?;
+            let text = id_arg("text")?;
+            let port = state
+                .running_profile_cdp
+                .lock()
+                .unwrap()
+                .get(&id)
+                .copied()
+                .ok_or_else(|| "Hồ sơ trình duyệt chưa mở.".to_string())?;
+            let res = profiles::cdp_type(port, &text)?;
+            Ok(json!({ "ok": true, "result": res }))
+        }
+        "browser_scroll" => {
+            let id = id_arg("id")?;
+            let delta_y = args.get("delta_y").and_then(|v| v.as_f64()).unwrap_or(500.0);
+            let port = state
+                .running_profile_cdp
+                .lock()
+                .unwrap()
+                .get(&id)
+                .copied()
+                .ok_or_else(|| "Hồ sơ trình duyệt chưa mở.".to_string())?;
+            let res = profiles::cdp_human_scroll(port, delta_y)?;
+            Ok(json!({ "ok": true, "result": res }))
+        }
+        "browser_get_cookies" => {
+            let id = id_arg("id")?;
+            let port = state
+                .running_profile_cdp
+                .lock()
+                .unwrap()
+                .get(&id)
+                .copied()
+                .ok_or_else(|| "Hồ sơ trình duyệt chưa mở.".to_string())?;
+            let cookies = profiles::cdp_get_cookies(port)?;
+            Ok(json!({ "ok": true, "count": cookies.len(), "cookies": cookies }))
+        }
+        "browser_set_window" => {
+            let id = id_arg("id")?;
+            let action = id_arg("action")?;
+            let pid = state
+                .running_profiles
+                .lock()
+                .unwrap()
+                .get(&id)
+                .copied()
+                .ok_or_else(|| "Hồ sơ trình duyệt chưa chạy.".to_string())?;
+            let count = profiles::control_profile_window(pid, &action)?;
+            if action == "hide" || action == "show" {
+                let conn = state.db.lock().unwrap();
+                let _ = profiles::set_profile_hidden(&conn, &id, action == "hide");
+            }
+            Ok(json!({ "ok": true, "action": action, "windows_affected": count }))
+        }
         "list_proxies" => {
             let conn = state.db.lock().unwrap();
             Ok(json!({ "proxies": proxies::list_proxies(&conn)? }))
@@ -756,6 +902,9 @@ pub fn handle_mcp_request(state: &AppState, body: Value) -> Value {
                 "resources": [
                     { "uri": "androidhub://status", "name": "System Status", "mimeType": "application/json" },
                     { "uri": "androidhub://phones", "name": "Android Phones", "mimeType": "application/json" },
+                    { "uri": "androidhub://profiles", "name": "Browser Profiles", "mimeType": "application/json" },
+                    { "uri": "androidhub://proxies", "name": "Configured Proxies", "mimeType": "application/json" },
+                    { "uri": "androidhub://vm-status", "name": "QEMU & LUKS VM Environment", "mimeType": "application/json" },
                     { "uri": "androidhub://logs", "name": "Audit Logs", "mimeType": "application/json" }
                 ]
             }),
@@ -773,6 +922,15 @@ pub fn handle_mcp_request(state: &AppState, body: Value) -> Value {
                 "androidhub://phones" => {
                     json!(phones::list_phones(&conn).unwrap_or_default()).to_string()
                 }
+                "androidhub://profiles" => {
+                    json!(profiles::list_profiles(&conn).unwrap_or_default()).to_string()
+                }
+                "androidhub://proxies" => {
+                    json!(proxies::list_proxies(&conn).unwrap_or_default()).to_string()
+                }
+                "androidhub://vm-status" => {
+                    json!(qemu_runner::inspect_vm_environment()).to_string()
+                }
                 "androidhub://logs" => {
                     json!(db::list_logs(&conn, 50).unwrap_or_default()).to_string()
                 }
@@ -785,7 +943,64 @@ pub fn handle_mcp_request(state: &AppState, body: Value) -> Value {
                 }),
             )
         }
-        "prompts/list" => rpc_ok(id, json!({ "prompts": [] })),
+        "prompts/list" => rpc_ok(
+            id,
+            json!({
+                "prompts": [
+                    {
+                        "name": "android_device_audit",
+                        "description": "Audit a running Android phone identity, SIM carrier, uptime, and proxy status",
+                        "arguments": [{ "name": "phone_id", "required": true }]
+                    },
+                    {
+                        "name": "browser_automation_plan",
+                        "description": "Plan a stealth CDP browser workflow using navigate, click, type, scroll, and cookies",
+                        "arguments": [
+                            { "name": "profile_id", "required": true },
+                            { "name": "goal", "required": true }
+                        ]
+                    },
+                    {
+                        "name": "human_gesture_workflow",
+                        "description": "Compose realistic Bezier human_tap/human_swipe/human_long_press/human_text interactions",
+                        "arguments": [{ "name": "phone_id", "required": true }]
+                    }
+                ]
+            }),
+        ),
+        "prompts/get" => {
+            let pname = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let pargs = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let msg = match pname {
+                "android_device_audit" => {
+                    let pid = pargs.get("phone_id").and_then(|v| v.as_str()).unwrap_or("<phone_id>");
+                    format!(
+                        "Inspect Android phone '{pid}' using list_phones, screenshot_phone, and verify its SIM operator, uptime, GPS, and proxy exit IP."
+                    )
+                }
+                "browser_automation_plan" => {
+                    let pid = pargs.get("profile_id").and_then(|v| v.as_str()).unwrap_or("<profile_id>");
+                    let goal = pargs.get("goal").and_then(|v| v.as_str()).unwrap_or("inspect page");
+                    format!(
+                        "For Browser Profile '{pid}', start_profile if stopped, then execute '{goal}' using browser_navigate, browser_click, browser_type, browser_scroll, and browser_get_cookies."
+                    )
+                }
+                "human_gesture_workflow" => {
+                    let pid = pargs.get("phone_id").and_then(|v| v.as_str()).unwrap_or("<phone_id>");
+                    format!(
+                        "Control Android phone '{pid}' using human_tap, human_swipe, human_long_press, human_pinch, and human_text with organic pauses between actions."
+                    )
+                }
+                _ => return rpc_err(id, -32602, &format!("Unknown prompt: {pname}")),
+            };
+            rpc_ok(
+                id,
+                json!({
+                    "description": pname,
+                    "messages": [{ "role": "user", "content": { "type": "text", "text": msg } }]
+                }),
+            )
+        }
         "tools/call" => {
             let tool_name = params
                 .get("name")

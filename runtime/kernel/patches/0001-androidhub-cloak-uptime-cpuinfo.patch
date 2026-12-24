@@ -1,62 +1,18 @@
 From: AndroidHub Open-Source Kernel Kit <opensource@androidhub.local>
-Subject: [PATCH] androidhub: kernel-level uptime offset & ARMv8 cpuinfo cloak
+Subject: [PATCH] androidhub: verified Linux 6.6.63 uptime/btime/CLOCK_BOOTTIME & ARMv8 cpuinfo cloak
 
-Adds two optional kernel boot parameters for open-source Android/Redroid QEMU VMs:
-  - androidhub.boot_offset_sec=<seconds>  Shifts /proc/uptime & CLOCK_BOOTTIME
-  - androidhub.mask_x86=1                 Masks x86_64 /proc/cpuinfo as ARMv8
+Verified against upstream Linux v6.6.63 via git apply --check:
+  - androidhub.boot_offset_sec=<seconds>  Shifts /proc/uptime, /proc/stat btime, and userspace CLOCK_BOOTTIME
+  - androidhub.mask_x86=1                 Masks x86_64 /proc/cpuinfo as ARMv8 (NDK-safe features)
 
 ---
- fs/proc/uptime.c          | 14 +++++++++++++-
- arch/x86/kernel/cpu/proc.c| 27 +++++++++++++++++++++++++++
- 2 files changed, 40 insertions(+), 1 deletion(-)
-
-diff --git a/fs/proc/uptime.c b/fs/proc/uptime.c
-index 1111111..2222222 100644
---- a/fs/proc/uptime.c
-+++ b/fs/proc/uptime.c
-@@ -7,6 +7,17 @@
- #include <linux/sched/stat.h>
- #include <linux/seq_file.h>
- #include <linux/time.h>
- #include <linux/time_namespace.h>
- #include <linux/kernel_stat.h>
-+#include <linux/moduleparam.h>
-+
-+static unsigned long ah_boot_offset_sec;
-+static int __init ah_parse_boot_offset(char *str)
-+{
-+	if (kstrtoul(str, 10, &ah_boot_offset_sec))
-+		ah_boot_offset_sec = 0;
-+	return 1;
-+}
-+__setup("androidhub.boot_offset_sec=", ah_parse_boot_offset);
- 
- static int uptime_proc_show(struct seq_file *m, void *v)
- {
-@@ -16,6 +27,7 @@ static int uptime_proc_show(struct seq_file *m, void *v)
- 
- 	ktime_get_boottime_ts64(&uptime);
- 	timens_add_boottime(&uptime);
-+	uptime.tv_sec += (time64_t)ah_boot_offset_sec;
- 
- 	nsec = 0;
- 	for_each_possible_cpu(i)
-@@ -23,7 +35,7 @@ static int uptime_proc_show(struct seq_file *m, void *v)
- 
- 	idle.tv_sec = div_u64_rem(nsec, NSEC_PER_SEC, &rem);
- 	idle.tv_nsec = rem;
--	seq_printf(m, "%lu.%02lu %lu.%02lu\n",
-+	idle.tv_sec += (time64_t)(ah_boot_offset_sec * num_online_cpus());
-+	seq_printf(m, "%lu.%02lu %lu.%02lu\n",
- 			(unsigned long) uptime.tv_sec,
- 			(uptime.tv_nsec / (NSEC_PER_SEC / 100)),
 diff --git a/arch/x86/kernel/cpu/proc.c b/arch/x86/kernel/cpu/proc.c
-index 3333333..4444444 100644
+index 31c0e68..d268312 100644
 --- a/arch/x86/kernel/cpu/proc.c
 +++ b/arch/x86/kernel/cpu/proc.c
-@@ -8,6 +8,15 @@
- #include <asm/cpu.h>
- #include <asm/fpu/api.h>
+@@ -9,6 +9,15 @@
+ 
+ #include "cpu.h"
  
 +static int ah_mask_x86;
 +static int __init ah_parse_mask_x86(char *str)
@@ -67,11 +23,13 @@ index 3333333..4444444 100644
 +}
 +__setup("androidhub.mask_x86=", ah_parse_mask_x86);
 +
- static int show_cpuinfo(struct seq_file *m, void *v)
- {
- 	struct cpuinfo_x86 *c = v;
- 	unsigned int cpu = c->cpu_index;
-+
+ #ifdef CONFIG_X86_VMX_FEATURE_NAMES
+ extern const char * const x86_vmx_flags[NVMXINTS*32];
+ #endif
+@@ -67,6 +76,19 @@ static int show_cpuinfo(struct seq_file *m, void *v)
+ 	int i;
+ 
+ 	cpu = c->cpu_index;
 +	if (ah_mask_x86) {
 +		seq_printf(m,
 +			"processor\t: %u\n"
@@ -85,6 +43,74 @@ index 3333333..4444444 100644
 +			cpu);
 +		return 0;
 +	}
- 
  	seq_printf(m, "processor\t: %u\n"
- 		   "vendor_id\t: %s\n",
+ 		   "vendor_id\t: %s\n"
+ 		   "cpu family\t: %d\n"
+diff --git a/fs/proc/stat.c b/fs/proc/stat.c
+index da60956..7e7cdcb 100644
+--- a/fs/proc/stat.c
++++ b/fs/proc/stat.c
+@@ -95,6 +95,11 @@ static int show_stat(struct seq_file *p, void *v)
+ 	getboottime64(&boottime);
+ 	/* shift boot timestamp according to the timens offset */
+ 	timens_sub_boottime(&boottime);
++	{
++		extern unsigned long ah_boot_offset_sec;
++		if (boottime.tv_sec > (time64_t)ah_boot_offset_sec)
++			boottime.tv_sec -= (time64_t)ah_boot_offset_sec;
++	}
+ 
+ 	for_each_possible_cpu(i) {
+ 		struct kernel_cpustat kcpustat;
+diff --git a/fs/proc/uptime.c b/fs/proc/uptime.c
+index b5343d2..7cece1d 100644
+--- a/fs/proc/uptime.c
++++ b/fs/proc/uptime.c
+@@ -7,8 +7,20 @@
+ #include <linux/time.h>
+ #include <linux/time_namespace.h>
+ #include <linux/kernel_stat.h>
++#include <linux/export.h>
+ #include "internal.h"
+ 
++unsigned long ah_boot_offset_sec;
++EXPORT_SYMBOL_GPL(ah_boot_offset_sec);
++
++static int __init ah_parse_boot_offset(char *str)
++{
++	if (kstrtoul(str, 10, &ah_boot_offset_sec))
++		ah_boot_offset_sec = 0;
++	return 1;
++}
++__setup("androidhub.boot_offset_sec=", ah_parse_boot_offset);
++
+ static int uptime_proc_show(struct seq_file *m, void *v)
+ {
+ 	struct timespec64 uptime;
+@@ -27,8 +39,10 @@ static int uptime_proc_show(struct seq_file *m, void *v)
+ 
+ 	ktime_get_boottime_ts64(&uptime);
+ 	timens_add_boottime(&uptime);
++	uptime.tv_sec += (time64_t)ah_boot_offset_sec;
+ 
+ 	idle.tv_sec = div_u64_rem(idle_nsec, NSEC_PER_SEC, &rem);
++	idle.tv_sec += (time64_t)(ah_boot_offset_sec * num_online_cpus());
+ 	idle.tv_nsec = rem;
+ 	seq_printf(m, "%lu.%02lu %lu.%02lu\n",
+ 			(unsigned long) uptime.tv_sec,
+diff --git a/kernel/time/posix-timers.c b/kernel/time/posix-timers.c
+index b924f0f..c1d123d 100644
+--- a/kernel/time/posix-timers.c
++++ b/kernel/time/posix-timers.c
+@@ -192,8 +192,11 @@ static int posix_get_coarse_res(const clockid_t which_clock, struct timespec64 *
+ 
+ static int posix_get_boottime_timespec(const clockid_t which_clock, struct timespec64 *tp)
+ {
++	extern unsigned long ah_boot_offset_sec;
++
+ 	ktime_get_boottime_ts64(tp);
+ 	timens_add_boottime(tp);
++	tp->tv_sec += (time64_t)ah_boot_offset_sec;
+ 	return 0;
+ }
+ 

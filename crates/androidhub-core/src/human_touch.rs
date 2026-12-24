@@ -1,7 +1,7 @@
 use crate::adb;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TouchDeviceCaps {
@@ -22,6 +22,18 @@ pub struct BezierPoint {
     pub major: i32,
     pub minor: i32,
     pub delay_ms: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TouchFrame {
+    pub delay_us: u64,
+    pub events: Vec<[i32; 3]>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TouchScript {
+    pub device: String,
+    pub frames: Vec<TouchFrame>,
 }
 
 /// Evaluates a cubic Bezier curve at parameter t in [0.0, 1.0].
@@ -53,13 +65,13 @@ pub fn generate_human_swipe_points(
 ) -> Vec<BezierPoint> {
     let mut rng = rand::rng();
     let dur = duration_ms.clamp(80, 4000);
-    let steps = ((dur / 16) as usize).clamp(10, 48);
+    // Native evdev engine handles smooth 60-120Hz trajectories with zero fork overhead
+    let steps = ((dur / 12) as usize).clamp(12, 96);
     let step_ms = (dur / (steps as u32)).max(8);
 
     let dx = (x2 - x1) as f64;
     let dy = (y2 - y1) as f64;
     let dist = (dx * dx + dy * dy).sqrt().max(1.0);
-    // Perpendicular unit vector for natural thumb arc
     let nx = -dy / dist;
     let ny = dx / dist;
     let arc_mag = (dist * rng.random_range(0.04..0.14)).clamp(8.0, 95.0);
@@ -95,12 +107,11 @@ pub fn generate_human_swipe_points(
             bx += rng.random_range(-1.6..1.6);
             by += rng.random_range(-1.6..1.6);
         }
-        // Bell-curve pressure: gentle touchdown -> full press -> gentle lift
         let bell = (std::f64::consts::PI * raw_t).sin().max(0.25);
         let pressure = ((peak_pressure as f64) * bell) as i32;
         let major = (base_major as f64 * (0.85 + 0.3 * bell)) as i32;
         let minor = (base_minor as f64 * (0.85 + 0.3 * bell)) as i32;
-        let jitter_ms = rng.random_range(0..=5);
+        let jitter_ms = rng.random_range(0..=4);
         pts.push(BezierPoint {
             x: bx.max(0.0),
             y: by.max(0.0),
@@ -212,8 +223,92 @@ fn map_to_evdev(val: f64, screen_max: i32, evdev_max: i32) -> i32 {
     (ratio * (evdev_max as f64)).round() as i32
 }
 
-/// Executes a multi-event touch script atomically in a single ADB shell call (fast & clean).
-fn run_evdev_script(serial: &str, data_root: &Path, script_body: &str) -> Result<(), String> {
+fn find_local_ah_touch_bin(arch: &str) -> Option<PathBuf> {
+    let bin_name = if arch.contains("aarch64") || arch.contains("arm64") {
+        "ah-touch-arm64"
+    } else {
+        "ah-touch-x86_64"
+    };
+    let candidates = [
+        PathBuf::from(r"L:\AndroidHubData\bin").join(bin_name),
+        PathBuf::from(r"F:\AndroidHubData\bin").join(bin_name),
+    ];
+    candidates.into_iter().find(|p| p.exists())
+}
+
+fn ensure_ah_touch_deployed(serial: &str) -> Result<(), String> {
+    if let Ok(out) = adb::adb_shell_timeout(
+        serial,
+        &["sh", "-c", "test -x /data/local/tmp/ah-touch && echo READY"],
+        4,
+    ) {
+        if out.trim() == "READY" {
+            return Ok(());
+        }
+    }
+    let arch = adb::adb_shell_timeout(serial, &["uname", "-m"], 5).unwrap_or_else(|_| "x86_64".into());
+    let local_bin = find_local_ah_touch_bin(arch.trim())
+        .ok_or_else(|| "Chưa có binary ah-touch trong L:\\AndroidHubData\\bin".to_string())?;
+    let adb_bin = adb::find_adb()?;
+    let mut push = adb::hidden_command(&adb_bin);
+    push.args([
+        "-s",
+        serial,
+        "push",
+        &local_bin.to_string_lossy(),
+        "/data/local/tmp/ah-touch",
+    ]);
+    let out = adb::run_command_with_timeout(&mut push, 12)?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    adb::adb_shell_timeout(serial, &["chmod", "755", "/data/local/tmp/ah-touch"], 5)?;
+    Ok(())
+}
+
+/// Primary engine: pipes compact JSON frames straight into our static native Linux `ah-touch` binary
+/// which writes 24-byte `struct input_event` frames directly into `/dev/input/eventN` (zero forks!).
+fn run_native_evdev_frames(serial: &str, dev: &str, frames: &[TouchFrame]) -> Result<(), String> {
+    ensure_ah_touch_deployed(serial)?;
+    let payload = TouchScript {
+        device: dev.to_string(),
+        frames: frames.to_vec(),
+    };
+    let json_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    let total_ms: u64 = frames.iter().map(|f| f.delay_us).sum::<u64>() / 1000;
+    let timeout_secs = (total_ms / 1000 + 12).clamp(12, 35);
+
+    let adb_bin = adb::find_adb()?;
+    let mut cmd = adb::hidden_command(&adb_bin);
+    cmd.args(["-s", serial, "shell", "/data/local/tmp/ah-touch"]);
+    let out = adb::run_command_with_stdin_timeout(&mut cmd, &json_bytes, timeout_secs)?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("ah-touch exited with {}", out.status)
+        } else {
+            err
+        });
+    }
+    Ok(())
+}
+
+/// Renders structured `TouchFrame` list into a fallback `sendevent` shell script if `ah-touch` is unavailable.
+pub fn render_sendevent_script(dev: &str, frames: &[TouchFrame]) -> String {
+    let mut s = format!("#!/system/bin/sh\nD={dev}\n");
+    for frame in frames {
+        if frame.delay_us > 0 {
+            s.push_str(&format!("sleep {:.3}\n", (frame.delay_us as f64) / 1_000_000.0));
+        }
+        for ev in &frame.events {
+            s.push_str(&format!("sendevent $D {} {} {}\n", ev[0], ev[1], ev[2]));
+        }
+    }
+    s
+}
+
+fn run_sendevent_fallback(serial: &str, data_root: &Path, dev: &str, frames: &[TouchFrame]) -> Result<(), String> {
+    let script_body = render_sendevent_script(dev, frames);
     let adb_bin = adb::find_adb()?;
     let tmp_dir = data_root.join("locks");
     let _ = std::fs::create_dir_all(&tmp_dir);
@@ -227,12 +322,27 @@ fn run_evdev_script(serial: &str, data_root: &Path, script_body: &str) -> Result
     let _ = std::fs::remove_file(&local_sh);
     push_res?;
 
-    let run_res = adb::adb_shell_timeout(serial, &["sh", &remote_sh], 15);
+    let total_ms: u64 = frames.iter().map(|f| f.delay_us).sum::<u64>() / 1000;
+    let timeout_secs = (total_ms / 1000 + 20).clamp(15, 45);
+    let run_res = adb::adb_shell_timeout(serial, &["sh", &remote_sh], timeout_secs);
     let _ = adb::adb_shell_timeout(serial, &["rm", "-f", &remote_sh], 5);
     run_res.map(|_| ())
 }
 
-/// Human-like single tap via kernel evdev Multi-Touch Protocol B (falls back to `adb_tap` if no evdev access).
+fn execute_evdev_frames(
+    serial: &str,
+    data_root: &Path,
+    dev: &str,
+    frames: &[TouchFrame],
+) -> Result<&'static str, String> {
+    if run_native_evdev_frames(serial, dev, frames).is_ok() {
+        return Ok("evdev-native");
+    }
+    run_sendevent_fallback(serial, data_root, dev, frames)?;
+    Ok("evdev-sendevent")
+}
+
+/// Human-like single tap via native kernel evdev Multi-Touch Protocol B (falls back to `adb_tap`).
 pub fn human_tap(serial: &str, data_root: &Path, x: i32, y: i32) -> Result<String, String> {
     let Ok(caps) = detect_touch_device(serial) else {
         adb::adb_tap(serial, x, y)?;
@@ -243,60 +353,49 @@ pub fn human_tap(serial: &str, data_root: &Path, x: i32, y: i32) -> Result<Strin
     let jy = (y as f64) + rng.random_range(-3.0..3.0);
     let ex1 = map_to_evdev(jx, caps.screen_w, caps.max_x);
     let ey1 = map_to_evdev(jy, caps.screen_h, caps.max_y);
-    // Tiny realistic 1-2px finger roll before lift
     let ex2 = map_to_evdev(jx + rng.random_range(-1.5..1.5), caps.screen_w, caps.max_x);
     let ey2 = map_to_evdev(jy + rng.random_range(-1.5..1.5), caps.screen_h, caps.max_y);
 
     let tid: i32 = rng.random_range(100..60000);
-    let hold_sec = (rng.random_range(65..=135) as f64) / 1000.0;
+    let hold_us = rng.random_range(65_000..=135_000u64);
     let pressure1 = rng.random_range(220..=360);
     let pressure2 = rng.random_range(440..=620);
     let major = rng.random_range(9..=15);
     let minor = (major - rng.random_range(2..=4)).max(5);
     let orient = rng.random_range(4..=24);
 
-    let dev = &caps.event_path;
-    let mut s = format!(
-        "#!/system/bin/sh\nD={dev}\n\
-         sendevent $D 3 47 0\n\
-         sendevent $D 3 57 {tid}\n\
-         sendevent $D 3 53 {ex1}\n\
-         sendevent $D 3 54 {ey1}\n"
-    );
+    let mut down = vec![[3, 47, 0], [3, 57, tid], [3, 53, ex1], [3, 54, ey1]];
     if caps.has_touch_major {
-        s.push_str(&format!("sendevent $D 3 48 {major}\nsendevent $D 3 49 {minor}\nsendevent $D 3 52 {orient}\n"));
+        down.extend_from_slice(&[[3, 48, major], [3, 49, minor], [3, 52, orient]]);
     }
     if caps.has_pressure {
-        s.push_str(&format!("sendevent $D 3 58 {pressure1}\n"));
+        down.push([3, 58, pressure1]);
     }
-    s.push_str(&format!(
-        "sendevent $D 1 330 1\nsendevent $D 0 0 0\n\
-         sleep {:.3}\n\
-         sendevent $D 3 53 {ex2}\n\
-         sendevent $D 3 54 {ey2}\n",
-        hold_sec * 0.55
-    ));
-    if caps.has_pressure {
-        s.push_str(&format!("sendevent $D 3 58 {pressure2}\n"));
-    }
-    s.push_str(&format!(
-        "sendevent $D 0 0 0\n\
-         sleep {:.3}\n\
-         sendevent $D 3 57 -1\n\
-         sendevent $D 1 330 0\n\
-         sendevent $D 0 0 0\n",
-        hold_sec * 0.45
-    ));
+    down.extend_from_slice(&[[1, 330, 1], [0, 0, 0]]);
 
-    if run_evdev_script(serial, data_root, &s).is_ok() {
-        Ok(format!("evdev-mt ({dev})"))
-    } else {
-        adb::adb_tap(serial, jx.round() as i32, jy.round() as i32)?;
-        Ok("adb-fallback".into())
+    let mut roll = vec![[3, 53, ex2], [3, 54, ey2]];
+    if caps.has_pressure {
+        roll.push([3, 58, pressure2]);
+    }
+    roll.push([0, 0, 0]);
+
+    let up = vec![[3, 57, -1], [1, 330, 0], [0, 0, 0]];
+    let frames = vec![
+        TouchFrame { delay_us: 0, events: down },
+        TouchFrame { delay_us: (hold_us * 55) / 100, events: roll },
+        TouchFrame { delay_us: (hold_us * 45) / 100, events: up },
+    ];
+
+    match execute_evdev_frames(serial, data_root, &caps.event_path, &frames) {
+        Ok(mode) => Ok(format!("{mode} ({})", caps.event_path)),
+        Err(_) => {
+            adb::adb_tap(serial, jx.round() as i32, jy.round() as i32)?;
+            Ok("adb-fallback".into())
+        }
     }
 }
 
-/// Human-like curved Bezier swipe with S-curve velocity and pressure profile via kernel evdev MT.
+/// Human-like curved Bezier swipe with S-curve velocity and pressure profile via native kernel evdev MT.
 pub fn human_swipe(
     serial: &str,
     data_root: &Path,
@@ -314,44 +413,42 @@ pub fn human_swipe(
     let mut rng = rand::rng();
     let tid: i32 = rng.random_range(100..60000);
     let orient = rng.random_range(6..=28);
-    let dev = &caps.event_path;
 
-    let mut s = format!("#!/system/bin/sh\nD={dev}\n");
+    let mut frames = Vec::with_capacity(pts.len() + 1);
     for (idx, pt) in pts.iter().enumerate() {
         let ex = map_to_evdev(pt.x, caps.screen_w, caps.max_x);
         let ey = map_to_evdev(pt.y, caps.screen_h, caps.max_y);
+        let mut evs = Vec::with_capacity(10);
         if idx == 0 {
-            s.push_str(&format!(
-                "sendevent $D 3 47 0\nsendevent $D 3 57 {tid}\n"
-            ));
+            evs.push([3, 47, 0]);
+            evs.push([3, 57, tid]);
         }
-        s.push_str(&format!(
-            "sendevent $D 3 53 {ex}\nsendevent $D 3 54 {ey}\n"
-        ));
+        evs.push([3, 53, ex]);
+        evs.push([3, 54, ey]);
         if caps.has_touch_major {
-            s.push_str(&format!(
-                "sendevent $D 3 48 {}\nsendevent $D 3 49 {}\nsendevent $D 3 52 {orient}\n",
-                pt.major, pt.minor
-            ));
+            evs.extend_from_slice(&[[3, 48, pt.major], [3, 49, pt.minor], [3, 52, orient]]);
         }
         if caps.has_pressure {
-            s.push_str(&format!("sendevent $D 3 58 {}\n", pt.pressure));
+            evs.push([3, 58, pt.pressure]);
         }
         if idx == 0 {
-            s.push_str("sendevent $D 1 330 1\n");
+            evs.push([1, 330, 1]);
         }
-        s.push_str("sendevent $D 0 0 0\n");
-        if idx + 1 < pts.len() {
-            s.push_str(&format!("sleep {:.3}\n", (pt.delay_ms as f64) / 1000.0));
-        }
+        evs.push([0, 0, 0]);
+        let delay_us = if idx == 0 { 0 } else { (pts[idx - 1].delay_ms as u64) * 1000 };
+        frames.push(TouchFrame { delay_us, events: evs });
     }
-    s.push_str("sendevent $D 3 57 -1\nsendevent $D 1 330 0\nsendevent $D 0 0 0\n");
+    frames.push(TouchFrame {
+        delay_us: 12_000,
+        events: vec![[3, 57, -1], [1, 330, 0], [0, 0, 0]],
+    });
 
-    if run_evdev_script(serial, data_root, &s).is_ok() {
-        Ok(format!("evdev-bezier ({}, {} pts)", dev, pts.len()))
-    } else {
-        adb::adb_swipe(serial, x1, y1, x2, y2, duration_ms)?;
-        Ok("adb-fallback".into())
+    match execute_evdev_frames(serial, data_root, &caps.event_path, &frames) {
+        Ok(mode) => Ok(format!("{mode}-bezier ({}, {} pts)", caps.event_path, pts.len())),
+        Err(_) => {
+            adb::adb_swipe(serial, x1, y1, x2, y2, duration_ms)?;
+            Ok("adb-fallback".into())
+        }
     }
 }
 
@@ -370,41 +467,48 @@ pub fn human_long_press(
     };
     let mut rng = rand::rng();
     let tid: i32 = rng.random_range(100..60000);
-    let dev = &caps.event_path;
-    let steps = (dur / 140).clamp(3, 25);
-    let step_sec = (dur as f64) / (steps as f64) / 1000.0;
+    let steps = (dur / 120).clamp(4, 32);
+    let step_us = ((dur as u64) * 1000) / (steps as u64);
 
-    let mut s = format!("#!/system/bin/sh\nD={dev}\n");
+    let mut frames = Vec::with_capacity((steps as usize) + 2);
     for i in 0..=steps {
         let jx = (x as f64) + rng.random_range(-1.4..1.4);
         let jy = (y as f64) + rng.random_range(-1.4..1.4);
         let ex = map_to_evdev(jx, caps.screen_w, caps.max_x);
         let ey = map_to_evdev(jy, caps.screen_h, caps.max_y);
+        let mut evs = Vec::with_capacity(8);
         if i == 0 {
-            s.push_str(&format!("sendevent $D 3 47 0\nsendevent $D 3 57 {tid}\n"));
+            evs.push([3, 47, 0]);
+            evs.push([3, 57, tid]);
         }
-        s.push_str(&format!("sendevent $D 3 53 {ex}\nsendevent $D 3 54 {ey}\n"));
+        evs.push([3, 53, ex]);
+        evs.push([3, 54, ey]);
         if caps.has_touch_major {
-            s.push_str(&format!("sendevent $D 3 48 {}\n", rng.random_range(11..=15)));
+            evs.push([3, 48, rng.random_range(11..=15)]);
         }
         if caps.has_pressure {
-            s.push_str(&format!("sendevent $D 3 58 {}\n", rng.random_range(460..=590)));
+            evs.push([3, 58, rng.random_range(460..=590)]);
         }
         if i == 0 {
-            s.push_str("sendevent $D 1 330 1\n");
+            evs.push([1, 330, 1]);
         }
-        s.push_str("sendevent $D 0 0 0\n");
-        if i < steps {
-            s.push_str(&format!("sleep {:.3}\n", step_sec));
-        }
+        evs.push([0, 0, 0]);
+        frames.push(TouchFrame {
+            delay_us: if i == 0 { 0 } else { step_us },
+            events: evs,
+        });
     }
-    s.push_str("sendevent $D 3 57 -1\nsendevent $D 1 330 0\nsendevent $D 0 0 0\n");
+    frames.push(TouchFrame {
+        delay_us: 15_000,
+        events: vec![[3, 57, -1], [1, 330, 0], [0, 0, 0]],
+    });
 
-    if run_evdev_script(serial, data_root, &s).is_ok() {
-        Ok(format!("evdev-longpress ({dev}, {dur}ms)"))
-    } else {
-        adb::adb_swipe(serial, x, y, x, y, dur)?;
-        Ok("adb-fallback".into())
+    match execute_evdev_frames(serial, data_root, &caps.event_path, &frames) {
+        Ok(mode) => Ok(format!("{mode}-longpress ({}, {dur}ms)", caps.event_path)),
+        Err(_) => {
+            adb::adb_swipe(serial, x, y, x, y, dur)?;
+            Ok("adb-fallback".into())
+        }
     }
 }
 
@@ -420,14 +524,13 @@ pub fn human_pinch(
 ) -> Result<String, String> {
     let caps = detect_touch_device(serial)?;
     let dur = duration_ms.clamp(180, 2500);
-    let steps = (dur / 24).clamp(8, 30);
-    let step_sec = (dur as f64) / (steps as f64) / 1000.0;
+    let steps = (dur / 18).clamp(10, 48);
+    let step_us = ((dur as u64) * 1000) / (steps as u64);
     let mut rng = rand::rng();
     let tid0: i32 = rng.random_range(100..30000);
     let tid1: i32 = tid0 + 1;
-    let dev = &caps.event_path;
 
-    let mut s = format!("#!/system/bin/sh\nD={dev}\n");
+    let mut frames = Vec::with_capacity((steps as usize) + 2);
     for i in 0..=steps {
         let t = smoothstep((i as f64) / (steps as f64));
         let half = ((start_dist as f64) + ((end_dist - start_dist) as f64) * t) * 0.5;
@@ -436,38 +539,41 @@ pub fn human_pinch(
         let x1 = map_to_evdev((cx as f64) + half * 0.7, caps.screen_w, caps.max_x);
         let y1 = map_to_evdev((cy as f64) + half * 0.7, caps.screen_h, caps.max_y);
 
-        s.push_str("sendevent $D 3 47 0\n");
+        let mut evs = Vec::with_capacity(14);
+        evs.push([3, 47, 0]);
         if i == 0 {
-            s.push_str(&format!("sendevent $D 3 57 {tid0}\n"));
+            evs.push([3, 57, tid0]);
         }
-        s.push_str(&format!("sendevent $D 3 53 {x0}\nsendevent $D 3 54 {y0}\n"));
+        evs.push([3, 53, x0]);
+        evs.push([3, 54, y0]);
         if caps.has_pressure {
-            s.push_str("sendevent $D 3 58 460\n");
+            evs.push([3, 58, 460]);
         }
-
-        s.push_str("sendevent $D 3 47 1\n");
+        evs.push([3, 47, 1]);
         if i == 0 {
-            s.push_str(&format!("sendevent $D 3 57 {tid1}\n"));
+            evs.push([3, 57, tid1]);
         }
-        s.push_str(&format!("sendevent $D 3 53 {x1}\nsendevent $D 3 54 {y1}\n"));
+        evs.push([3, 53, x1]);
+        evs.push([3, 54, y1]);
         if caps.has_pressure {
-            s.push_str("sendevent $D 3 58 450\n");
+            evs.push([3, 58, 450]);
         }
         if i == 0 {
-            s.push_str("sendevent $D 1 330 1\n");
+            evs.push([1, 330, 1]);
         }
-        s.push_str("sendevent $D 0 0 0\n");
-        if i < steps {
-            s.push_str(&format!("sleep {:.3}\n", step_sec));
-        }
+        evs.push([0, 0, 0]);
+        frames.push(TouchFrame {
+            delay_us: if i == 0 { 0 } else { step_us },
+            events: evs,
+        });
     }
-    s.push_str(
-        "sendevent $D 3 47 0\nsendevent $D 3 57 -1\n\
-         sendevent $D 3 47 1\nsendevent $D 3 57 -1\n\
-         sendevent $D 1 330 0\nsendevent $D 0 0 0\n",
-    );
-    run_evdev_script(serial, data_root, &s)?;
-    Ok(format!("evdev-pinch ({dev}, {steps} pts)"))
+    frames.push(TouchFrame {
+        delay_us: 15_000,
+        events: vec![[3, 47, 0], [3, 57, -1], [3, 47, 1], [3, 57, -1], [1, 330, 0], [0, 0, 0]],
+    });
+
+    let mode = execute_evdev_frames(serial, data_root, &caps.event_path, &frames)?;
+    Ok(format!("{mode}-pinch ({}, {steps} pts)", caps.event_path))
 }
 
 /// Human-cadence typing (~6–11 chars/sec with organic per-character delay).
@@ -480,13 +586,13 @@ pub fn human_text(serial: &str, text: &str) -> Result<usize, String> {
     let mut rng = rand::rng();
     for ch in &clean {
         if *ch == ' ' {
-            adb::adb_shell_timeout(serial, &["input", "keyevent", "KEYCODE_SPACE"], 8)?;
-            std::thread::sleep(std::time::Duration::from_millis(rng.random_range(110..=210)));
+            let _ = adb::adb_shell_timeout(serial, &["input", "keyevent", "62"], 6);
         } else {
-            let s = ch.to_string();
-            adb::adb_shell_timeout(serial, &["input", "text", &s], 8)?;
-            std::thread::sleep(std::time::Duration::from_millis(rng.random_range(65..=155)));
+            let token = ch.to_string();
+            let _ = adb::adb_text(serial, &token);
         }
+        let delay = rng.random_range(85..=175);
+        std::thread::sleep(std::time::Duration::from_millis(delay));
     }
     Ok(clean.len())
 }

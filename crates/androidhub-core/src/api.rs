@@ -1,6 +1,6 @@
 use crate::{
-    adb, credentials, db, human_touch, mcp, phone_apps, phone_runtime, phones, profiles, proxies,
-    qemu_runner, window_sync, AppState, OperationStatus,
+    adb, ai_client, credentials, db, human_touch, mcp, phone_apps, phone_runtime, phones, profiles,
+    proxies, qemu_runner, window_sync, AppState, OperationStatus,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -12,9 +12,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::time::Duration;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -38,6 +35,9 @@ pub async fn serve_local_api(state: AppState, preferred_port: u16) {
         .route("/v1/profiles/{id}/browser/type", post(profile_browser_type_api))
         .route("/v1/profiles/{id}/browser/scroll", post(profile_browser_scroll_api))
         .route("/v1/profiles/{id}/backup", post(backup_profile_api))
+        .route("/v1/profiles/{id}/restore", post(restore_profile_api))
+        .route("/v1/profiles/{id}/window", post(window_profile_api))
+        .route("/v1/profiles/{id}/stealth", post(stealth_profile_api))
         .route("/v1/profiles/{id}/copy-cookies", post(copy_profile_cookies_api))
         .route("/v1/operations/{id}", get(get_operation_api))
         .route("/v1/proxies", get(list_proxies_api))
@@ -71,6 +71,10 @@ pub async fn serve_local_api(state: AppState, preferred_port: u16) {
         .route("/v1/phones/{id}/touch/pinch", post(human_pinch_api))
         .route("/v1/phones/{id}/touch/human-text", post(human_text_api))
         .route("/v1/phones/{id}/gps", post(set_gps_api))
+        .route("/v1/phones/{id}/recover", post(recover_phone_api))
+        .route("/v1/phones/{id}/settings", get(get_phone_settings_api).post(set_phone_settings_api))
+        .route("/v1/phones/{id}/sms", post(send_phone_sms_api))
+        .route("/v1/phones/{id}/files", get(list_phone_files_api).post(manage_phone_files_api))
         .route("/v1/sync/arrange", post(sync_arrange_api))
         .route("/v1/phone-apps", get(list_phone_apps_api))
         .route("/v1/vm/status", get(vm_status_api))
@@ -286,6 +290,8 @@ async fn get_ai_config_api(State(state): State<AppState>) -> Json<Value> {
     let conn = state.db.lock().unwrap();
     let base_url = db::get_setting(&conn, "ai_base_url").unwrap_or_default();
     let model = db::get_setting(&conn, "ai_model").unwrap_or_default();
+    let provider_raw = db::get_setting(&conn, "ai_provider").unwrap_or_default();
+    let provider = ai_client::provider_name(ai_client::detect_provider(&provider_raw, &base_url));
     let has_key = credentials::read_ai_secret()
         .ok()
         .flatten()
@@ -293,15 +299,18 @@ async fn get_ai_config_api(State(state): State<AppState>) -> Json<Value> {
         .unwrap_or(false);
     Json(json!({
         "configured": !base_url.trim().is_empty(),
+        "provider": provider,
         "base_url": base_url,
         "model": model,
         "has_api_key": has_key,
+        "supports": ["openai", "anthropic", "gemini", "https", "sse_stream", "tool_calling"]
     }))
 }
 
 #[derive(Deserialize)]
 struct AiConfigReq {
     base_url: String,
+    provider: Option<String>,
     model: Option<String>,
     api_key: Option<String>,
 }
@@ -312,6 +321,9 @@ async fn set_ai_config_api(
 ) -> impl IntoResponse {
     let conn = state.db.lock().unwrap();
     let _ = db::set_setting(&conn, "ai_base_url", req.base_url.trim());
+    if let Some(p) = req.provider {
+        let _ = db::set_setting(&conn, "ai_provider", p.trim());
+    }
     if let Some(m) = req.model {
         let _ = db::set_setting(&conn, "ai_model", m.trim());
     }
@@ -324,76 +336,26 @@ async fn set_ai_config_api(
     (StatusCode::OK, Json(json!({ "ok": true })))
 }
 
-fn forward_http_json_post(url: &str, api_key: &str, body_str: &str) -> Result<Value, String> {
-    let stripped = url
-        .strip_prefix("http://")
-        .ok_or_else(|| {
-            "Hiện hỗ trợ chuyển tiếp trực tiếp tới AI provider HTTP nội bộ (VD: Ollama http://127.0.0.1:11434/v1/chat/completions hoặc LM Studio http://127.0.0.1:1234/v1/chat/completions)."
-                .to_string()
-        })?;
-    let (host_port, path) = match stripped.find('/') {
-        Some(i) => (&stripped[..i], &stripped[i..]),
-        None => (stripped, "/"),
-    };
-    let addr = if host_port.contains(':') {
-        host_port.to_string()
-    } else {
-        format!("{host_port}:80")
-    };
-    let sock = addr
-        .parse()
-        .map_err(|_| format!("Địa chỉ AI provider không hợp lệ: {addr}"))?;
-    let mut stream = TcpStream::connect_timeout(&sock, Duration::from_secs(4))
-        .map_err(|e| format!("Không kết nối được tới AI provider {addr}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let auth_line = if api_key.is_empty() {
-        String::new()
-    } else {
-        format!("Authorization: Bearer {api_key}\r\n")
-    };
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\n{auth_line}Content-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
-        body_str.len()
-    );
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("Lỗi gửi tới AI provider: {e}"))?;
-    let mut raw = String::new();
-    let _ = stream.read_to_string(&mut raw);
-    proxies::parse_http_json_body(&raw)
-        .ok_or_else(|| "Phản hồi từ AI provider không phải JSON hợp lệ.".into())
-}
-
-async fn ai_messages_api(State(state): State<AppState>, Json(body): Json<Value>) -> impl IntoResponse {
-    let (base_url, default_model, api_key) = {
+async fn ai_messages_api(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    let (provider_hint, base_url, default_model, api_key) = {
         let conn = state.db.lock().unwrap();
+        let p = db::get_setting(&conn, "ai_provider").unwrap_or_default();
         let u = db::get_setting(&conn, "ai_base_url").unwrap_or_default();
-        let m = db::get_setting(&conn, "ai_model").unwrap_or_else(|| "llama3.2".into());
+        let m = db::get_setting(&conn, "ai_model").unwrap_or_else(|| "gpt-4o-mini".into());
         let k = credentials::read_ai_secret().ok().flatten().unwrap_or_default();
-        (u, m, k)
+        (p, u, m, k)
     };
     if base_url.trim().is_empty() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
                 "error": "ai_provider_not_configured",
-                "detail": "Chưa cấu hình AI provider thật (base_url / model). Hãy cấu hình qua POST /v1/ai/config (VD: Ollama http://127.0.0.1:11434/v1/chat/completions)."
+                "detail": "Chưa cấu hình AI provider (OpenAI / Anthropic / Gemini / Ollama). Hãy cấu hình qua POST /v1/ai/config."
             })),
-        );
+        )
+            .into_response();
     }
-
-    let mut payload = body;
-    if payload.get("model").is_none() {
-        payload["model"] = json!(default_model);
-    }
-    let body_str = payload.to_string();
-    let res = tokio::task::spawn_blocking(move || forward_http_json_post(&base_url, &api_key, &body_str))
-        .await
-        .unwrap_or_else(|e| Err(e.to_string()));
-    match res {
-        Ok(v) => (StatusCode::OK, Json(v)),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(json!({ "error": "ai_upstream_error", "detail": e }))),
-    }
+    ai_client::forward_ai_message(&provider_hint, &base_url, &default_model, &api_key, body).await
 }
 
 async fn list_adb_devices_api() -> Json<Value> {
@@ -1554,5 +1516,329 @@ async fn vm_luks_verify_pipe_api(State(state): State<AppState>) -> impl IntoResp
     match res {
         Ok(out) => (StatusCode::OK, Json(json!({ "ok": true, "qemu_img_output": out }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct ProfileWindowReq {
+    action: String,
+}
+
+async fn window_profile_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<ProfileWindowReq>,
+) -> impl IntoResponse {
+    let st = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let pid = st
+            .running_profiles
+            .lock()
+            .unwrap()
+            .get(&id)
+            .copied()
+            .ok_or_else(|| "Hồ sơ trình duyệt chưa khởi chạy.".to_string())?;
+        let count = profiles::control_profile_window(pid, &req.action)?;
+        if req.action.eq_ignore_ascii_case("hide") || req.action.eq_ignore_ascii_case("show") {
+            let conn = st.db.lock().unwrap();
+            let _ = profiles::set_profile_hidden(&conn, &id, req.action.eq_ignore_ascii_case("hide"));
+        }
+        Ok::<(String, usize), String>((req.action, count))
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok((act, n)) => (StatusCode::OK, Json(json!({ "ok": true, "action": act, "windows_affected": n }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ProfileRestoreReq {
+    backup_path: Option<String>,
+}
+
+async fn restore_profile_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<ProfileRestoreReq>>,
+) -> impl IntoResponse {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let st = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let conn = st.db.lock().unwrap();
+        let count = profiles::restore_profile_zip(&conn, &st.data_root, &id, req.backup_path.as_deref())?;
+        db::log_event(&conn, "INFO", "profile", &format!("Restored {count} files for profile {id}"));
+        Ok::<usize, String>(count)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(n) => (StatusCode::OK, Json(json!({ "ok": true, "restored_files": n }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct ProfileStealthReq {
+    timezone: Option<String>,
+    locale: Option<String>,
+}
+
+async fn stealth_profile_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<ProfileStealthReq>>,
+) -> impl IntoResponse {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let port_opt = state.running_profile_cdp.lock().unwrap().get(&id).copied();
+    let Some(port) = port_opt else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Hồ sơ trình duyệt chưa mở." })));
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        profiles::apply_cdp_stealth(port, req.timezone.as_deref(), req.locale.as_deref())
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(v) => (StatusCode::OK, Json(json!({ "ok": true, "result": v }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+async fn recover_phone_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let st = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut phone = {
+            let conn = st.db.lock().unwrap();
+            let mut p = phones::list_phones(&conn)?
+                .into_iter()
+                .find(|x| x.id == id)
+                .ok_or_else(|| "phone_not_found".to_string())?;
+            phones::ensure_phone_sim_json(&conn, &st.data_root, &mut p);
+            p
+        };
+        if phone.runtime == "avd" && phone.adb_serial.trim().is_empty() {
+            let avd_name = phones::create_isolated_avd(&phone.id, &phone.preset, &phone.platform)?;
+            let conn = st.db.lock().unwrap();
+            phones::set_phone_serial(&conn, &phone.id, &avd_name)?;
+            phone.adb_serial = avd_name;
+        }
+        let mut actions = vec!["synced_sim_identity"];
+        if let Ok(serial) = adb::resolve_online_serial(&phone.runtime, &phone.adb_serial) {
+            let _ = adb::adb_set_gps(&serial, phone.gps_lat, phone.gps_lon);
+            let _ = adb::adb_set_timezone(&serial, &phone.timezone);
+            let _ = phone_runtime::apply_proxy_live(&st.data_root, &st.db, &st.running_proxies, &phone);
+            actions.push("reapplied_gps_tz_proxy");
+            let conn = st.db.lock().unwrap();
+            let _ = phones::set_phone_state(&conn, &phone.id, "running");
+            db::log_event(&conn, "INFO", "phone", &format!("Recovered online phone '{}' ({serial})", phone.name));
+            return Ok::<Value, String>(json!({ "ok": true, "online": true, "serial": serial, "actions": actions }));
+        }
+        let conn = st.db.lock().unwrap();
+        let _ = phones::set_phone_state(&conn, &phone.id, "stopped");
+        db::log_event(&conn, "INFO", "phone", &format!("Recovered offline phone '{}' config/state", phone.name));
+        Ok(json!({ "ok": true, "online": false, "actions": actions }))
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err(e) if e == "phone_not_found" => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+async fn get_phone_settings_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let st = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let phone = {
+            let conn = st.db.lock().unwrap();
+            phones::list_phones(&conn)?
+                .into_iter()
+                .find(|p| p.id == id)
+                .ok_or_else(|| "phone_not_found".to_string())?
+        };
+        let mut live = json!({});
+        if let Ok(serial) = adb::resolve_online_serial(&phone.runtime, &phone.adb_serial) {
+            let http_proxy = adb::adb_shell_timeout(&serial, &["settings", "get", "global", "http_proxy"], 5).unwrap_or_default();
+            let private_dns = adb::adb_shell_timeout(&serial, &["settings", "get", "global", "private_dns_mode"], 5).unwrap_or_default();
+            let device_name = adb::adb_shell_timeout(&serial, &["settings", "get", "global", "device_name"], 5).unwrap_or_default();
+            live = json!({
+                "serial": serial,
+                "http_proxy": http_proxy.trim(),
+                "private_dns_mode": private_dns.trim(),
+                "device_name": device_name.trim(),
+            });
+        }
+        Ok::<Value, String>(json!({
+            "phone": phone,
+            "live_android_settings": live
+        }))
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err(e) if e == "phone_not_found" => (StatusCode::NOT_FOUND, Json(json!({ "error": e }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetPhoneSettingsReq {
+    namespace: Option<String>,
+    key: Option<String>,
+    value: Option<String>,
+    meta: Option<phones::PhoneUpdateMeta>,
+}
+
+async fn set_phone_settings_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SetPhoneSettingsReq>,
+) -> impl IntoResponse {
+    let st = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        if let Some(meta) = req.meta {
+            let conn = st.db.lock().unwrap();
+            phones::update_phone_meta(&conn, &id, meta)?;
+        }
+        let mut applied_live = false;
+        if let (Some(k), Some(v)) = (req.key, req.value) {
+            let ns = req.namespace.as_deref().unwrap_or("global");
+            if !matches!(ns, "global" | "secure" | "system") {
+                return Err("Namespace chỉ chấp nhận: global, secure, system".into());
+            }
+            let serial = find_phone_serial_lockfree(&st, &id)?;
+            adb::adb_shell_timeout(&serial, &["settings", "put", ns, &k, &v], 6)?;
+            applied_live = true;
+        }
+        Ok::<bool, String>(applied_live)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(live) => (StatusCode::OK, Json(json!({ "ok": true, "applied_live": live }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct SendSmsReq {
+    from: String,
+    message: String,
+}
+
+async fn send_phone_sms_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SendSmsReq>,
+) -> impl IntoResponse {
+    let st = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let serial = find_phone_serial_lockfree(&st, &id)?;
+        let adb_bin = adb::find_adb()?;
+        let mut cmd = adb::hidden_command(&adb_bin);
+        cmd.args(["-s", &serial, "emu", "sms", "send", &req.from, &req.message]);
+        let out = adb::run_command_with_timeout(&mut cmd, 8)?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok::<String, String>(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(out) => (StatusCode::OK, Json(json!({ "ok": true, "output": out }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct PhoneFilesQuery {
+    path: Option<String>,
+}
+
+async fn list_phone_files_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<PhoneFilesQuery>,
+) -> impl IntoResponse {
+    let dir = q.path.unwrap_or_else(|| "/sdcard".into());
+    let st = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let serial = find_phone_serial_lockfree(&st, &id)?;
+        let raw = adb::adb_shell_timeout(&serial, &["ls", "-la", &dir], 8)?;
+        let entries: Vec<String> = raw
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty() && !l.starts_with("total "))
+            .collect();
+        Ok::<Value, String>(json!({ "ok": true, "path": dir, "entries": entries }))
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct PhoneFilesOpReq {
+    action: String,
+    local_path: Option<String>,
+    remote_path: String,
+}
+
+async fn manage_phone_files_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<PhoneFilesOpReq>,
+) -> impl IntoResponse {
+    let st = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let serial = find_phone_serial_lockfree(&st, &id)?;
+        let adb_bin = adb::find_adb()?;
+        match req.action.trim().to_ascii_lowercase().as_str() {
+            "push" => {
+                let lp = req.local_path.ok_or("Thiếu local_path")?;
+                let mut cmd = adb::hidden_command(&adb_bin);
+                cmd.args(["-s", &serial, "push", &lp, &req.remote_path]);
+                let out = adb::run_command_with_timeout(&mut cmd, 30)?;
+                if !out.status.success() {
+                    return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                }
+                Ok(json!({ "ok": true, "action": "push", "output": String::from_utf8_lossy(&out.stdout).trim() }))
+            }
+            "pull" => {
+                let lp = req.local_path.ok_or("Thiếu local_path")?;
+                let mut cmd = adb::hidden_command(&adb_bin);
+                cmd.args(["-s", &serial, "pull", &req.remote_path, &lp]);
+                let out = adb::run_command_with_timeout(&mut cmd, 30)?;
+                if !out.status.success() {
+                    return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+                }
+                Ok(json!({ "ok": true, "action": "pull", "output": String::from_utf8_lossy(&out.stdout).trim() }))
+            }
+            "rm" | "delete" => {
+                adb::adb_shell_timeout(&serial, &["rm", "-rf", &req.remote_path], 10)?;
+                Ok(json!({ "ok": true, "action": "rm", "remote_path": req.remote_path }))
+            }
+            other => Err(format!("Hành động file không hỗ trợ: {other}")),
+        }
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(v) => (StatusCode::OK, Json(v)),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
     }
 }

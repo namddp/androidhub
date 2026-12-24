@@ -41,6 +41,77 @@ pub fn hidden_command(program: &PathBuf) -> Command {
     cmd
 }
 
+/// Runs a command with piped stdin, hard wall-clock timeout, and non-deadlocking stdout/stderr capture.
+pub fn run_command_with_stdin_timeout(
+    cmd: &mut Command,
+    stdin_bytes: &[u8],
+    timeout_secs: u64,
+) -> Result<Output, String> {
+    use std::io::Write;
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Không chạy được tiến trình: {e}"))?;
+    let pid = child.id();
+
+    let payload = stdin_bytes.to_vec();
+    let mut in_pipe = child.stdin.take();
+    let in_handle = std::thread::spawn(move || {
+        if let Some(ref mut p) = in_pipe {
+            let _ = p.write_all(&payload);
+            let _ = p.flush();
+        }
+    });
+
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = out_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = err_pipe {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_pid(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("Lệnh quá thời gian ({timeout_secs}s) và đã tự hủy."));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                kill_pid(pid);
+                return Err(format!("Lỗi chờ tiến trình: {e}"));
+            }
+        }
+    };
+
+    let _ = in_handle.join();
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Runs a command with a hard wall-clock timeout and non-deadlocking stdout/stderr capture.
 pub fn run_command_with_timeout(cmd: &mut Command, timeout_secs: u64) -> Result<Output, String> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());

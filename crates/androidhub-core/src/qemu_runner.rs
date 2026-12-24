@@ -309,44 +309,90 @@ pub fn create_luks_overlay_image(
 
 #[cfg(windows)]
 pub fn spawn_luks_secret_pipe(passphrase: &str) -> Result<String, String> {
+    spawn_luks_secret_pipe_with_retries(passphrase, 1, 20)
+}
+
+#[cfg(windows)]
+pub fn spawn_luks_secret_pipe_with_retries(
+    passphrase: &str,
+    max_opens: usize,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows::Win32::Storage::FileSystem::{FlushFileBuffers, WriteFile, PIPE_ACCESS_DUPLEX};
     use windows::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
+        PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
 
     let pipe_name = format!(r"\\.\pipe\ah-ovl-{}", uuid::Uuid::new_v4().simple());
     let wide: Vec<u16> = pipe_name.encode_utf16().chain(Some(0)).collect();
-    let handle = unsafe {
+    let create_instance = |w: &[u16]| unsafe {
         CreateNamedPipeW(
-            PCWSTR(wide.as_ptr()),
+            PCWSTR(w.as_ptr()),
             PIPE_ACCESS_DUPLEX,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-            1,
+            PIPE_UNLIMITED_INSTANCES,
             512,
             512,
-            5000,
+            15000,
             None,
         )
     };
-    if handle == INVALID_HANDLE_VALUE {
+
+    let first_handle = create_instance(&wide);
+    if first_handle == INVALID_HANDLE_VALUE {
         return Err("Không tạo được Windows Named Pipe cho LUKS key".into());
     }
 
-    let raw_handle = handle.0 as isize;
+    let first_raw = first_handle.0 as isize;
     let secret_bytes = passphrase.as_bytes().to_vec();
+    let opens = max_opens.clamp(1, 3);
+    let done = Arc::new(AtomicBool::new(false));
+    let done_wd = done.clone();
+    let pipe_wd = pipe_name.clone();
+
+    // Watchdog unblocks ConnectNamedPipe cleanly if QEMU exits before opening the pipe
     std::thread::spawn(move || {
-        let h = HANDLE(raw_handle as *mut core::ffi::c_void);
-        unsafe {
-            // ConnectNamedPipe returns Ok or ERROR_PIPE_CONNECTED if client opened before wait
-            let _ = ConnectNamedPipe(h, None);
-            let mut written = 0u32;
-            let _ = WriteFile(h, Some(&secret_bytes), Some(&mut written), None);
-            // FlushFileBuffers blocks until QEMU finishes reading all bytes, then CloseHandle signals clean EOF
-            let _ = FlushFileBuffers(h);
-            let _ = CloseHandle(h);
+        std::thread::sleep(std::time::Duration::from_secs(timeout_secs.clamp(5, 60)));
+        if !done_wd.load(Ordering::SeqCst) {
+            done_wd.store(true, Ordering::SeqCst);
+            for _ in 0..opens {
+                let _ = std::fs::File::open(&pipe_wd);
+            }
         }
+    });
+
+    std::thread::spawn(move || {
+        let mut current = HANDLE(first_raw as *mut core::ffi::c_void);
+        for attempt in 0..opens {
+            if done.load(Ordering::SeqCst) {
+                unsafe {
+                    let _ = CloseHandle(current);
+                }
+                break;
+            }
+            unsafe {
+                let _ = ConnectNamedPipe(current, None);
+                if !done.load(Ordering::SeqCst) {
+                    let mut written = 0u32;
+                    let _ = WriteFile(current, Some(&secret_bytes), Some(&mut written), None);
+                    let _ = FlushFileBuffers(current);
+                }
+                let _ = CloseHandle(current);
+            }
+            if attempt + 1 < opens && !done.load(Ordering::SeqCst) {
+                let next_h = create_instance(&wide);
+                if next_h == INVALID_HANDLE_VALUE {
+                    break;
+                }
+                current = next_h;
+            }
+        }
+        done.store(true, Ordering::SeqCst);
     });
 
     Ok(pipe_name)

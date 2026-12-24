@@ -3,8 +3,8 @@ set -euo pipefail
 
 # AndroidHub Open-Source VM Pack Builder (Linux / WSL2 / Docker)
 # Produces ALL 5 files required to boot QEMU-Redroid:
-#   out/bzImage            (Linux 6.6 LTS + AndroidHub uptime/cpuinfo cloak patch)
-#   out/initrd.img         (BusyBox initramfs mounting rootfs + overlay-ah-mask + data)
+#   out/bzImage            (Linux 6.6.63 LTS + verified AndroidHub uptime/btime/CLOCK_BOOTTIME/cpuinfo patch)
+#   out/initrd.img         (BusyBox initramfs with block-device wait loop & mount verification)
 #   out/rootfs.img         (Open-source Redroid Android 14 ext4 image)
 #   out/data-template.img  (Clean 4G ext4 data partition template)
 #   out/overlay-ah-mask.img(LUKS AES-256-XTS encrypted overlay)
@@ -23,7 +23,7 @@ if [ ! -d "linux-${KERNEL_VER}" ]; then
   tar -xf "linux-${KERNEL_VER}.tar.xz"
 fi
 
-echo "[2/6] Applying AndroidHub cloak patch (strict mode — fails on reject)..."
+echo "[2/6] Applying verified Linux ${KERNEL_VER} AndroidHub cloak patch (strict mode)..."
 cd "linux-${KERNEL_VER}"
 if ! patch -p1 --dry-run -R < "${SCRIPT_DIR}/patches/0001-androidhub-cloak-uptime-cpuinfo.patch" >/dev/null 2>&1; then
   patch -p1 < "${SCRIPT_DIR}/patches/0001-androidhub-cloak-uptime-cpuinfo.patch"
@@ -31,16 +31,20 @@ fi
 make x86_64_defconfig
 scripts/kconfig/merge_config.sh -m .config "${SCRIPT_DIR}/androidhub_kernel.fragment"
 make olddefconfig
+# Verify essential built-in drivers exist so module-less initrd can mount /dev/sda + /dev/vda
+for sym in CONFIG_EXT4_FS=y CONFIG_SCSI_VIRTIO=y CONFIG_VIRTIO_BLK=y CONFIG_DEVTMPFS=y CONFIG_OVERLAY_FS=y; do
+  grep -q "^${sym}$" .config || { echo "FATAL: missing ${sym} in kernel .config"; exit 1; }
+done
 make -j"$(nproc)" bzImage
 cp arch/x86/boot/bzImage "${OUT_DIR}/bzImage"
 cd ..
 
-echo "[3/6] Building minimal BusyBox initrd.img (mounts rootfs + LUKS overlay + data)..."
+echo "[3/6] Building BusyBox initrd.img (with block-device wait & mount verification)..."
 rm -rf initrd_root
 mkdir -p initrd_root/{bin,dev,proc,sys,mnt/lower,mnt/overlay,mnt/upper,mnt/work,mnt/newroot}
 BUSYBOX_BIN="$(command -v busybox)"
 cp "$BUSYBOX_BIN" initrd_root/bin/busybox
-for cmd in sh mount umount mkdir switch_root sleep cat echo; do
+for cmd in sh mount umount mkdir switch_root sleep cat echo ls test; do
   ln -sf busybox "initrd_root/bin/$cmd"
 done
 cat > initrd_root/init << 'EOF_INIT'
@@ -48,15 +52,53 @@ cat > initrd_root/init << 'EOF_INIT'
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
-sleep 1
-mount -o ro /dev/sda /mnt/lower || mount -o ro /dev/vda /mnt/lower
-mount /dev/vda /mnt/upper 2>/dev/null || mount /dev/vdb /mnt/upper
+
+wait_dev() {
+  dev="$1"
+  tries="${2:-30}"
+  i=0
+  while [ ! -b "$dev" ] && [ "$i" -lt "$tries" ]; do
+    sleep 0.2
+    i=$((i + 1))
+  done
+  [ -b "$dev" ]
+}
+
+echo "[ah-initrd] Waiting for rootfs (/dev/sda) and data (/dev/vda)..."
+wait_dev /dev/sda 40 || echo "[ah-initrd] WARN: /dev/sda not ready, checking /dev/vda"
+wait_dev /dev/vda 40 || echo "[ah-initrd] WARN: /dev/vda not ready"
+
+if [ -b /dev/sda ] && mount -t ext4 -o ro /dev/sda /mnt/lower; then
+  DATA_DEV=/dev/vda
+  OVL_DEV=/dev/vdb
+elif [ -b /dev/vda ] && mount -t ext4 -o ro /dev/vda /mnt/lower; then
+  DATA_DEV=/dev/vdb
+  OVL_DEV=/dev/vdc
+else
+  echo "[ah-initrd] FATAL: failed to mount rootfs! Block devices:"
+  ls -la /dev/sd* /dev/vd* 2>/dev/null || true
+  exec /bin/sh
+fi
+
+if ! mount -t ext4 "$DATA_DEV" /mnt/upper; then
+  echo "[ah-initrd] WARN: $DATA_DEV mount failed, falling back to tmpfs upper"
+  mount -t tmpfs tmpfs /mnt/upper
+fi
 mkdir -p /mnt/upper/upper /mnt/upper/work
-if [ -b /dev/vdb ] && mount -o ro /dev/vdb /mnt/overlay 2>/dev/null; then
+
+if [ -b "$OVL_DEV" ] && mount -o ro "$OVL_DEV" /mnt/overlay 2>/dev/null; then
   mount -t overlay overlay -o lowerdir=/mnt/overlay:/mnt/lower,upperdir=/mnt/upper/upper,workdir=/mnt/upper/work /mnt/newroot
 else
   mount -t overlay overlay -o lowerdir=/mnt/lower,upperdir=/mnt/upper/upper,workdir=/mnt/upper/work /mnt/newroot
 fi
+
+if [ ! -x /mnt/newroot/init ]; then
+  echo "[ah-initrd] FATAL: /mnt/newroot/init missing!"
+  ls -la /mnt/newroot
+  exec /bin/sh
+fi
+
+echo "[ah-initrd] Switching root to Android /init..."
 exec switch_root /mnt/newroot /init
 EOF_INIT
 chmod +x initrd_root/init
@@ -85,4 +127,8 @@ qemu-img convert -f raw -O luks \
   overlay_raw.img "${OUT_DIR}/overlay-ah-mask.img"
 shred -u luks.key 2>/dev/null || rm -f luks.key
 
-echo "Done! Copy all 5 images in ${OUT_DIR}/ into L:\\AndroidHubData\\vm-pack\\"
+if [ -d "/mnt/l/AndroidHubData/vm-pack" ]; then
+  echo "Copying built VM pack straight to L:\\AndroidHubData\\vm-pack\\..."
+  cp -f "${OUT_DIR}/bzImage" "${OUT_DIR}/initrd.img" "${OUT_DIR}/rootfs.img" "${OUT_DIR}/data-template.img" /mnt/l/AndroidHubData/vm-pack/
+fi
+echo "Done! All VM pack images are ready in ${OUT_DIR}/ (and L:\\AndroidHubData\\vm-pack\\)."

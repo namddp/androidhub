@@ -16,22 +16,98 @@ pub fn pick_free_port(start: u16) -> u16 {
     start
 }
 
-pub fn parse_proxy_url(raw: &str) -> Option<(String, String, u16)> {
+#[derive(Debug, Clone)]
+pub struct ParsedProxyUrl {
+    pub protocol: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub sni: Option<String>,
+}
+
+pub fn parse_proxy_url_full(raw: &str) -> Option<ParsedProxyUrl> {
+    use base64::Engine;
     let s = raw.trim();
     if s.is_empty() {
         return None;
     }
-    let (proto, rest) = if let Some(r) = s.strip_prefix("socks5://") {
+    let (proto, rest_full) = if let Some(r) = s.strip_prefix("socks5://") {
         ("socks5".to_string(), r)
+    } else if let Some(r) = s.strip_prefix("ss://") {
+        ("ss".to_string(), r)
+    } else if let Some(r) = s.strip_prefix("vless://") {
+        ("vless".to_string(), r)
+    } else if let Some(r) = s.strip_prefix("trojan://") {
+        ("trojan".to_string(), r)
+    } else if let Some(r) = s.strip_prefix("https://") {
+        ("http".to_string(), r)
     } else if let Some(r) = s.strip_prefix("http://") {
         ("http".to_string(), r)
     } else {
         ("http".to_string(), s)
     };
-    let host_part = rest.rsplit('@').next().unwrap_or(rest);
-    let (host, port_str) = host_part.rsplit_once(':')?;
+
+    // Strip #fragment and parse ?query (for sni=...)
+    let without_frag = rest_full.split('#').next().unwrap_or(rest_full);
+    let (main_part, query_part) = match without_frag.split_once('?') {
+        Some((m, q)) => (m, Some(q)),
+        None => (without_frag, None),
+    };
+    let sni = query_part.and_then(|q| {
+        q.split('&').find_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            if k.eq_ignore_ascii_case("sni") && !v.is_empty() {
+                Some(v.to_string())
+            } else {
+                None
+            }
+        })
+    });
+
+    let (auth_part, host_part) = match main_part.rsplit_once('@') {
+        Some((a, h)) => (Some(a), h),
+        None => (None, main_part),
+    };
+    let host_clean = host_part.split('/').next().unwrap_or(host_part);
+    let (host, port_str) = host_clean.rsplit_once(':')?;
     let port: u16 = port_str.parse().ok()?;
-    Some((proto, host.to_string(), port))
+
+    let (mut username, mut password) = (String::new(), String::new());
+    if let Some(auth) = auth_part {
+        if proto == "ss" && !auth.contains(':') {
+            // SIP002 base64-encoded "method:password"
+            let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(auth)
+                .or_else(|_| base64::engine::general_purpose::STANDARD.decode(auth))
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .unwrap_or_default();
+            if let Some((m, p)) = decoded.split_once(':') {
+                username = m.to_string();
+                password = p.to_string();
+            }
+        } else if let Some((u, p)) = auth.split_once(':') {
+            username = u.to_string();
+            password = p.to_string();
+        } else {
+            username = auth.to_string();
+        }
+    }
+
+    Some(ParsedProxyUrl {
+        protocol: proto,
+        host: host.to_string(),
+        port,
+        username,
+        password,
+        sni,
+    })
+}
+
+pub fn parse_proxy_url(raw: &str) -> Option<(String, String, u16)> {
+    let p = parse_proxy_url_full(raw)?;
+    Some((p.protocol, p.host, p.port))
 }
 
 /// Resolves credentials from DB first, then spawns sing-box WITHOUT holding the DB lock.
@@ -51,16 +127,16 @@ pub fn start_singbox_for_phone(
     if !vm_env.singbox_ready {
         return Ok(None);
     }
-    let Some((proto, host, port)) = parse_proxy_url(&phone.proxy) else {
+    let Some(parsed) = parse_proxy_url_full(&phone.proxy) else {
         return Ok(None);
     };
 
-    let (username, password) = {
+    let (db_user, db_pass) = {
         let conn = db.lock().unwrap();
         proxies::list_proxies(&conn)
             .unwrap_or_default()
             .into_iter()
-            .find(|px| px.host == host && px.port == port)
+            .find(|px| px.host == parsed.host && px.port == parsed.port)
             .map(|px| {
                 let pw: String = crate::credentials::read_proxy_secret(&px.id)
                     .ok()
@@ -79,12 +155,28 @@ pub fn start_singbox_for_phone(
             .unwrap_or_default()
     };
 
+    let username = if !parsed.username.is_empty() { parsed.username } else { db_user };
+    let password = if !parsed.password.is_empty() { parsed.password } else { db_pass };
+
     let local_port = pick_free_port(28100);
     let cfg_path = data_root
         .join("phones")
         .join(&phone.id)
         .join("sing-box.json");
-    proxies::build_singbox_config(&cfg_path, local_port, &proto, &host, port, &username, &password)?;
+    let cfg_val = proxies::build_singbox_config_json(
+        local_port,
+        &parsed.protocol,
+        &parsed.host,
+        parsed.port,
+        &username,
+        &password,
+        parsed.sni.as_deref(),
+    );
+    if let Some(parent) = cfg_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_val).unwrap())
+        .map_err(|e| e.to_string())?;
 
     if let Some(old_pid) = running_proxies.lock().unwrap().remove(&phone.id) {
         adb::kill_pid(old_pid);
@@ -112,6 +204,7 @@ pub fn apply_proxy_live(
                 &serial,
                 &["settings", "put", "global", "http_proxy", &format!("127.0.0.1:{p}")],
             );
+            let _ = adb::adb_shell(&serial, &["settings", "put", "global", "private_dns_mode", "off"]);
         } else if !phone.proxy.trim().is_empty() {
             let clean = phone
                 .proxy
@@ -119,6 +212,7 @@ pub fn apply_proxy_live(
                 .trim_start_matches("http://")
                 .trim_start_matches("socks5://");
             let _ = adb::adb_shell(&serial, &["settings", "put", "global", "http_proxy", clean]);
+            let _ = adb::adb_shell(&serial, &["settings", "put", "global", "private_dns_mode", "off"]);
         } else {
             let _ = adb::adb_shell(&serial, &["settings", "put", "global", "http_proxy", ":0"]);
         }
@@ -697,7 +791,10 @@ fn reapply_post_zygote_sim_props(data_root: &Path, serial: &str, phone: &phones:
          $RP gsm.operator.iso-country '{iso}'\n\
          $RP ro.kernel.qemu '0'\n\
          $RP ro.boot.qemu '0'\n\
-         $RP --delete ro.boot.qemu.avd_name 2>/dev/null || true\n"
+         $RP ro.kernel.android.qemud '0'\n\
+         $RP --delete ro.boot.qemu.avd_name 2>/dev/null || true\n\
+         $RP --delete ro.boot.qemu.gltransport.name 2>/dev/null || true\n\
+         $RP --delete init.svc.goldfish-logcat 2>/dev/null || true\n"
     );
     let local_sim = data_root.join("phones").join(&phone.id).join("apply_sim.sh");
     if let Some(parent) = local_sim.parent() {
@@ -880,6 +977,11 @@ pub fn spawn_boot_provisioner(
                 let _ = adb::adb_shell_timeout(
                     &s3,
                     &["settings", "put", "global", "http_proxy", &format!("127.0.0.1:{port}")],
+                    6,
+                );
+                let _ = adb::adb_shell_timeout(
+                    &s3,
+                    &["settings", "put", "global", "private_dns_mode", "off"],
                     6,
                 );
             }

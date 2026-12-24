@@ -1,4 +1,5 @@
 pub mod adb;
+pub mod ai_client;
 pub mod api;
 pub mod credentials;
 pub mod db;
@@ -276,7 +277,8 @@ mod tests {
         assert!(api::is_allowed_origin("http://127.0.0.1:1420"));
         assert!(api::is_allowed_origin("http://tauri.localhost"));
         assert!(!api::is_allowed_origin("https://evil.example.com"));
-        assert_eq!(phones::normalize_avd_platform("android14"), "android-35");
+        assert_eq!(phones::normalize_avd_platform("android14"), "android-34");
+        assert_eq!(phones::normalize_avd_platform("android-35"), "android-35");
         assert_eq!(phones::normalize_avd_platform("android-37.0"), "android-37.0");
         assert_eq!(phones::list_sim_carriers().as_array().unwrap().len(), 12);
 
@@ -306,7 +308,7 @@ mod tests {
             &state,
             json!({ "jsonrpc": "2.0", "id": 4, "method": "resources/list" }),
         );
-        assert_eq!(res_resp["result"]["resources"].as_array().unwrap().len(), 3);
+        assert!(res_resp["result"]["resources"].as_array().unwrap().len() >= 6);
 
         let call_resp = mcp::handle_mcp_request(
             &state,
@@ -362,5 +364,133 @@ mod tests {
         assert!(mid_p >= start_p);
         assert!(human_touch::smoothstep(0.0) == 0.0);
         assert!(human_touch::smoothstep(1.0) == 1.0);
+    }
+
+    #[test]
+    fn test_singbox_multiprotocol_and_dns_guard() {
+        let ss = phone_runtime::parse_proxy_url_full(
+            "ss://YWVzLTI1Ni1nY206c2VjcmV0MTIz@1.2.3.4:8388#jp-node",
+        )
+        .expect("parse ss://");
+        assert_eq!(ss.protocol, "ss");
+        assert_eq!(ss.host, "1.2.3.4");
+        assert_eq!(ss.port, 8388);
+        assert_eq!(ss.username, "aes-256-gcm");
+        assert_eq!(ss.password, "secret123");
+
+        let vless = phone_runtime::parse_proxy_url_full(
+            "vless://11111111-2222-3333-4444-555555555555@v.example.com:443?sni=cdn.example.com",
+        )
+        .expect("parse vless://");
+        assert_eq!(vless.protocol, "vless");
+        assert_eq!(vless.sni.as_deref(), Some("cdn.example.com"));
+
+        let cfg = proxies::build_singbox_config_json(
+            28199,
+            &ss.protocol,
+            &ss.host,
+            ss.port,
+            &ss.username,
+            &ss.password,
+            None,
+        );
+        assert_eq!(cfg["outbounds"][0]["type"], "shadowsocks");
+        assert_eq!(cfg["outbounds"][0]["multiplex"]["enabled"], true);
+        assert_eq!(cfg["dns"]["servers"][0]["detour"], "proxy");
+        assert_eq!(cfg["route"]["rules"][1]["port"], 443);
+        assert_eq!(cfg["route"]["rules"][1]["action"], "reject");
+
+        let sb = PathBuf::from(r"L:\AndroidHubData\bin\sing-box.exe");
+        if sb.exists() {
+            let tmp_cfg = std::env::temp_dir().join(format!("ah_sb_test_{}.json", uuid::Uuid::new_v4()));
+            std::fs::write(&tmp_cfg, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+            let out = adb::hidden_command(&sb)
+                .args(["check", "-c", &tmp_cfg.to_string_lossy()])
+                .output()
+                .expect("run sing-box check");
+            let _ = std::fs::remove_file(&tmp_cfg);
+            assert!(
+                out.status.success(),
+                "sing-box check failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn test_ai_provider_routing_and_gemini_payload() {
+        use ai_client::{build_gemini_payload, build_upstream_endpoint, detect_provider, AiProvider};
+
+        assert_eq!(
+            detect_provider("", "https://api.anthropic.com/v1/messages"),
+            AiProvider::Anthropic
+        );
+        assert_eq!(
+            detect_provider("", "https://generativelanguage.googleapis.com/v1beta"),
+            AiProvider::Gemini
+        );
+        assert_eq!(
+            detect_provider("openai", "http://127.0.0.1:11434/v1"),
+            AiProvider::OpenAi
+        );
+        assert!(build_upstream_endpoint(
+            AiProvider::Gemini,
+            "https://generativelanguage.googleapis.com/v1beta",
+            "gemini-2.5-flash",
+            true
+        )
+        .contains(":streamGenerateContent?alt=sse"));
+
+        let g = build_gemini_payload(
+            &serde_json::json!({
+                "system": "You are helpful",
+                "messages": [{ "role": "user", "content": "hi" }]
+            }),
+            true,
+        );
+        assert_eq!(g["contents"][0]["role"], "user");
+        assert!(g["tools"][0]["functionDeclarations"].as_array().unwrap().len() >= 34);
+    }
+
+    #[test]
+    fn test_avd_platform_normalization() {
+        assert_eq!(phones::normalize_avd_platform("android-34"), "android-34");
+        assert_eq!(phones::normalize_avd_platform("android14"), "android-34");
+        assert_eq!(phones::normalize_avd_platform("android-35"), "android-35");
+        assert_eq!(phones::normalize_avd_platform("36"), "android-36");
+        assert_eq!(phones::normalize_avd_platform("android-37.0"), "android-37.0");
+    }
+
+    #[test]
+    fn test_mcp_34_tools_and_resources_prompts() {
+        let tmp = std::env::temp_dir().join(format!("ah_mcp34_{}", uuid::Uuid::new_v4()));
+        let state = AppState::init(Some(tmp.clone())).expect("init");
+        let list = mcp::handle_mcp_request(
+            &state,
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+        );
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert!(tools.len() >= 34, "expected >=34 MCP tools, got {}", tools.len());
+
+        let res_list = mcp::handle_mcp_request(
+            &state,
+            serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "resources/list" }),
+        );
+        assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 6);
+
+        let pr_get = mcp::handle_mcp_request(
+            &state,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "prompts/get",
+                "params": { "name": "android_device_audit", "arguments": { "phone_id": "p1" } }
+            }),
+        );
+        assert!(pr_get["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("p1"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
