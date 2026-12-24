@@ -1426,11 +1426,13 @@ export default function App() {
         )}
       </main>
 
-      {/* Phone Config 6-Tab Modal */}
+      {/* Compact Phone Create / Edit Modal */}
       {modalState && (
         <PhoneModal
           mode={modalState.mode}
           initialPhone={modalState.phone}
+          phoneCount={phones.length}
+          busy={busyId === 'create-phone'}
           presets={presets}
           proxies={proxies}
           apps={apps}

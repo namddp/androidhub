@@ -1,24 +1,46 @@
 import { useState } from 'react';
-import { X, Cpu, Smartphone, MapPin, Shield, Fingerprint, Package, RefreshCw, Zap } from 'lucide-react';
+import {
+  X,
+  ChevronDown,
+  ChevronRight,
+  RefreshCw,
+  Zap,
+  SlidersHorizontal,
+  Package,
+} from 'lucide-react';
 
 const COUNTRY_PRESETS = {
-  JP: { label: 'JP — Nhật Bản', locale: 'ja-JP', tz: 'Asia/Tokyo', carrier: 'NTT DOCOMO', lat: 35.6762, lon: 139.6503 },
-  US: { label: 'US — Hoa Kỳ', locale: 'en-US', tz: 'America/New_York', carrier: 'T-Mobile', lat: 40.7128, lon: -74.006 },
-  VN: { label: 'VN — Việt Nam', locale: 'vi-VN', tz: 'Asia/Ho_Chi_Minh', carrier: 'Viettel', lat: 21.0278, lon: 105.8342 },
-  KR: { label: 'KR — Hàn Quốc', locale: 'ko-KR', tz: 'Asia/Seoul', carrier: 'SKTelecom', lat: 37.5665, lon: 126.978 },
-  SG: { label: 'SG — Singapore', locale: 'en-SG', tz: 'Asia/Singapore', carrier: 'Singtel', lat: 1.3521, lon: 103.8198 },
-  GB: { label: 'GB — Vương quốc Anh', locale: 'en-GB', tz: 'Europe/London', carrier: 'EE', lat: 51.5074, lon: -0.1278 },
-  DE: { label: 'DE — Đức', locale: 'de-DE', tz: 'Europe/Berlin', carrier: 'Telekom.de', lat: 52.52, lon: 13.405 },
-  FR: { label: 'FR — Pháp', locale: 'fr-FR', tz: 'Europe/Paris', carrier: 'Orange F', lat: 48.8566, lon: 2.3522 },
-  TH: { label: 'TH — Thái Lan', locale: 'th-TH', tz: 'Asia/Bangkok', carrier: 'AIS', lat: 13.7563, lon: 100.5018 },
-  ID: { label: 'ID — Indonesia', locale: 'id-ID', tz: 'Asia/Jakarta', carrier: 'Telkomsel', lat: -6.2088, lon: 106.8456 },
-  AU: { label: 'AU — Úc', locale: 'en-AU', tz: 'Australia/Sydney', carrier: 'Telstra', lat: -33.8688, lon: 151.2093 },
-  CA: { label: 'CA — Canada', locale: 'en-CA', tz: 'America/Toronto', carrier: 'Rogers', lat: 43.6532, lon: -79.3832 },
+  JP: { label: 'Nhật Bản (JP)', locale: 'ja-JP', tz: 'Asia/Tokyo', carrier: 'NTT DOCOMO', lat: 35.6762, lon: 139.6503 },
+  VN: { label: 'Việt Nam (VN)', locale: 'vi-VN', tz: 'Asia/Ho_Chi_Minh', carrier: 'Viettel', lat: 21.0278, lon: 105.8342 },
+  US: { label: 'Hoa Kỳ (US)', locale: 'en-US', tz: 'America/New_York', carrier: 'T-Mobile', lat: 40.7128, lon: -74.006 },
+  KR: { label: 'Hàn Quốc (KR)', locale: 'ko-KR', tz: 'Asia/Seoul', carrier: 'SKTelecom', lat: 37.5665, lon: 126.978 },
+  SG: { label: 'Singapore (SG)', locale: 'en-SG', tz: 'Asia/Singapore', carrier: 'Singtel', lat: 1.3521, lon: 103.8198 },
+  TH: { label: 'Thái Lan (TH)', locale: 'th-TH', tz: 'Asia/Bangkok', carrier: 'AIS', lat: 13.7563, lon: 100.5018 },
+  ID: { label: 'Indonesia (ID)', locale: 'id-ID', tz: 'Asia/Jakarta', carrier: 'Telkomsel', lat: -6.2088, lon: 106.8456 },
+  GB: { label: 'Anh (GB)', locale: 'en-GB', tz: 'Europe/London', carrier: 'EE', lat: 51.5074, lon: -0.1278 },
+  DE: { label: 'Đức (DE)', locale: 'de-DE', tz: 'Europe/Berlin', carrier: 'Telekom.de', lat: 52.52, lon: 13.405 },
+  FR: { label: 'Pháp (FR)', locale: 'fr-FR', tz: 'Europe/Paris', carrier: 'Orange F', lat: 48.8566, lon: 2.3522 },
+  AU: { label: 'Úc (AU)', locale: 'en-AU', tz: 'Australia/Sydney', carrier: 'Telstra', lat: -33.8688, lon: 151.2093 },
+  CA: { label: 'Canada (CA)', locale: 'en-CA', tz: 'America/Toronto', carrier: 'Rogers', lat: 43.6532, lon: -79.3832 },
 };
+
+const PRESET_SHORT_NAME = {
+  'poco-f6': 'POCO F6',
+  'lab-d': 'S23 Ultra',
+  'lab-a': 'Galaxy A52',
+  'galaxy-a52': 'Galaxy A52',
+  'galaxy-a52-5g': 'Galaxy A52',
+};
+
+const formatPresetShort = (ps) =>
+  PRESET_SHORT_NAME[ps.id] ||
+  ps.label.replace(/^Samsung\s+/i, '').replace(/\s*\(.*\)$/, '').trim();
 
 export default function PhoneModal({
   mode, // 'create' | 'edit'
   initialPhone,
+  phoneCount = 0,
+  busy = false,
   presets,
   proxies,
   apps,
@@ -33,9 +55,13 @@ export default function PhoneModal({
   onFollowNetwork,
   onInstallApkFromCatalog,
 }) {
-  const [tab, setTab] = useState('general');
+  const isEdit = mode === 'edit';
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showApks, setShowApks] = useState(false);
+
   const defaultRuntime =
     initialPhone?.runtime || (vmStatus?.qemu_redroid_bootable ? 'qemu-redroid' : 'avd');
+
   const [form, setForm] = useState({
     name: initialPhone?.name || '',
     folder: initialPhone?.folder || '',
@@ -79,17 +105,24 @@ export default function PhoneModal({
     }
   });
 
-  const tabs = [
-    { id: 'general', label: 'Thông tin chung', icon: Smartphone },
-    { id: 'hardware', label: 'Phần cứng', icon: Cpu },
-    { id: 'sim', label: 'SIM & Danh tính', icon: Fingerprint },
-    { id: 'gps', label: 'GPS Vị trí', icon: MapPin },
-    { id: 'proxy', label: 'Mạng & Proxy', icon: Shield },
-    ...(mode === 'edit' ? [{ id: 'apps', label: 'Cài APK', icon: Package }] : []),
-  ];
+  const applyCountry = (code) => {
+    const cp = COUNTRY_PRESETS[code] || COUNTRY_PRESETS.JP;
+    setForm((prev) => ({
+      ...prev,
+      country: code,
+      locale: cp.locale,
+      timezone: cp.tz,
+      carrier: cp.carrier,
+      gps_lat: cp.lat,
+      gps_lon: cp.lon,
+    }));
+  };
+
+  const suggestedName = `${(PRESET_SHORT_NAME[form.preset] || 'POCO F6').replace(/\s+/g, '-')}-${phoneCount + 1}`;
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (busy) return;
     const tagsArr = form.tagsText
       .split(',')
       .map((s) => s.trim())
@@ -100,518 +133,417 @@ export default function PhoneModal({
       .filter(Boolean);
     const payload = {
       ...form,
+      name: form.name.trim() || (isEdit ? initialPhone.name : suggestedName),
       tags: JSON.stringify(tagsArr),
       proxy_rotation: JSON.stringify(rotationArr),
       gps_lat: Number(form.gps_lat) || 35.6762,
       gps_lon: Number(form.gps_lon) || 139.6503,
       uptime_days: Math.max(10, Math.min(30, Number(form.uptime_days) || 18)),
     };
-    if (mode === 'create') {
-      await onSaveCreate(payload);
-    } else {
+    if (isEdit) {
       await onSaveEdit(initialPhone.id, payload);
+    } else {
+      await onSaveCreate(payload);
     }
   };
 
-  const setCityPreset = (country, locale, tz, carrier, lat, lon) => {
-    setForm((prev) => ({
-      ...prev,
-      country,
-      locale,
-      timezone: tz,
-      carrier,
-      gps_lat: lat,
-      gps_lon: lon,
-    }));
-  };
-
   return (
-    <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+    <div
+      className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !busy) onClose();
+      }}
+    >
       <form
         onSubmit={handleSubmit}
-        className="w-full max-w-3xl rounded-2xl border border-slate-800 bg-slate-900 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+        className="w-full max-w-md rounded-xl border border-slate-800 bg-slate-900 shadow-2xl overflow-hidden flex flex-col max-h-[88vh]"
       >
-        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800">
+        {/* Header */}
+        <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-800">
           <div>
             <h3 className="font-semibold text-base text-white">
-              {mode === 'create' ? 'Tạo điện thoại mới' : `Cài đặt điện thoại — ${initialPhone.name}`}
+              {isEdit ? `Cài đặt — ${initialPhone.name}` : 'Thêm điện thoại mới'}
             </h3>
-            <p className="text-xs text-slate-400">
-              Cấu hình phần cứng, SIM, GPS, Proxy và danh tính thiết bị độc lập
+            <p className="text-[11px] text-slate-400">
+              {isEdit
+                ? 'Chỉnh nhanh thông tin máy hoặc mở tùy chọn nâng cao bên dưới'
+                : 'Tự động gắn sẵn SIM, Wi-Fi, CH Play, Pin & Uptime ngẫu nhiên'}
             </p>
           </div>
-          <button type="button" onClick={onClose} className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400">
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={busy}
+            className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white transition"
+            aria-label="Đóng"
+          >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        {/* Modal Tabs */}
-        <div className="flex overflow-x-auto border-b border-slate-800 bg-slate-950/60 px-3">
-          {tabs.map((item) => {
-            const Icon = item.icon;
-            const active = tab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setTab(item.id)}
-                className={`flex items-center gap-1.5 px-3.5 py-2.5 text-xs font-medium border-b-2 whitespace-nowrap transition ${
-                  active
-                    ? 'border-emerald-500 text-emerald-400'
-                    : 'border-transparent text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5" />
-                {item.label}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Modal Body */}
+        {/* Single Compact Form Body */}
         <div className="p-5 overflow-y-auto space-y-4 text-xs flex-1">
-          {tab === 'general' && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-slate-400 mb-1">Tên máy</label>
-                <input
-                  type="text"
-                  placeholder="VD: POCO F6 - TikTok JP 01"
-                  value={form.name}
-                  onChange={(e) => setForm({ ...form, name: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-slate-400 mb-1">Thư mục (Folder)</label>
-                <input
-                  type="text"
-                  placeholder="VD: tiktok-jp, shopee..."
-                  value={form.folder}
-                  onChange={(e) => setForm({ ...form, folder: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-slate-400 mb-1">Tags (ngăn cách bằng dấu phẩy)</label>
-                <input
-                  type="text"
-                  placeholder="vip, jp, farm"
-                  value={form.tagsText}
-                  onChange={(e) => setForm({ ...form, tagsText: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-slate-400 mb-1">Động cơ chạy (Runtime)</label>
-                <select
-                  value={form.runtime}
-                  disabled={mode === 'edit'}
-                  onChange={(e) => {
-                    const rt = e.target.value;
-                    setForm({
-                      ...form,
-                      runtime: rt,
-                      platform: rt === 'qemu-redroid' ? 'android14-qemu' : 'android-35',
-                    });
-                  }}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm disabled:opacity-60"
-                >
-                  <option value="qemu-redroid">
-                    QEMU-Redroid Android 14 ({vmStatus?.qemu_redroid_bootable ? 'Nhanh ~14s • Kernel 6.6.63 + LUKS — Sẵn sàng' : 'Chưa có bộ ảnh VM'})
-                  </option>
-                  <option value="avd">QEMU-AVD Android 15 (Google APIs • Resetprop)</option>
-                  <option value="adb">Máy thật / ADB có sẵn</option>
-                </select>
-              </div>
-              {form.runtime === 'adb' && (
-                <div className="md:col-span-2">
-                  <label className="block text-slate-400 mb-1">ADB Serial</label>
-                  <input
-                    type="text"
-                    placeholder="VD: 127.0.0.1:6201 hoặc R3CW..."
-                    value={form.adb_serial}
-                    onChange={(e) => setForm({ ...form, adb_serial: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm font-mono"
-                  />
-                </div>
-              )}
-              <div className="md:col-span-2">
-                <label className="block text-slate-400 mb-1">Ghi chú</label>
-                <textarea
-                  rows={2}
-                  value={form.notes}
-                  onChange={(e) => setForm({ ...form, notes: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm"
-                />
-              </div>
-            </div>
-          )}
+          {/* 1. Tên máy */}
+          <div>
+            <label className="block text-slate-300 font-medium mb-1.5">Tên điện thoại</label>
+            <input
+              type="text"
+              autoFocus
+              placeholder={`Để trống tự đặt: ${suggestedName}`}
+              value={form.name}
+              onChange={(e) => setForm({ ...form, name: e.target.value })}
+              className="w-full px-3.5 py-2.5 rounded-lg bg-slate-950 border border-slate-800 focus:border-emerald-500 focus:outline-none text-sm text-white placeholder:text-slate-500"
+            />
+          </div>
 
-          {tab === 'hardware' && (
-            <div className="space-y-4">
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-slate-400 mb-1">Bộ dịch ARM (Native Bridge)</label>
-                  <select
-                    value={form.arm_mode}
-                    onChange={(e) => setForm({ ...form, arm_mode: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800"
-                  >
-                    <option value="ndk-arm64">ARM64 — libndk_translation (Khuyên dùng)</option>
-                    <option value="houdini-arm32-64">ARM64 + ARM32 — Houdini / QEMU</option>
-                    <option value="x86-only">x86_64 thuần (Tắt dịch ARM)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-slate-400 mb-1">Phiên bản Android</label>
-                  <select
-                    value={form.platform}
-                    disabled={mode === 'edit' || form.runtime === 'qemu-redroid'}
-                    onChange={(e) => setForm({ ...form, platform: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 disabled:opacity-60"
-                  >
-                    {form.runtime === 'qemu-redroid' ? (
-                      <option value="android14-qemu">Android 14 (QEMU-Redroid • Kernel 6.6.63 + LUKS)</option>
-                    ) : (
-                      <>
-                        <option value="android-35">Android 15 (Google APIs • Root + Resetprop)</option>
-                        <option value="android-37.0">Android 16/17 (Google Play Store)</option>
-                      </>
-                    )}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-slate-400 mb-1">Uptime thiết bị (10–30 ngày)</label>
-                  <div className="flex gap-1.5">
-                    <input
-                      type="number"
-                      min={10}
-                      max={30}
-                      value={form.uptime_days}
-                      onChange={(e) => setForm({ ...form, uptime_days: e.target.value })}
-                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setForm({ ...form, uptime_days: 10 + Math.floor(Math.random() * 21) })}
-                      className="px-2.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-400 shrink-0"
-                      title="Random 10–30 ngày"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              <label className="block text-slate-400">Chọn khuôn mẫu thiết bị (Preset)</label>
-              <div className="grid grid-cols-1 gap-2.5">
-                {presets.map((ps) => (
-                  <label
+          {/* 2. Dòng máy (3 nút chọn nhanh gọn trong 1 hàng) */}
+          <div>
+            <label className="block text-slate-300 font-medium mb-1.5">Dòng máy</label>
+            <div className="grid grid-cols-3 gap-2">
+              {presets.map((ps) => {
+                const selected = form.preset === ps.id;
+                const shortLabel = formatPresetShort(ps);
+                return (
+                  <button
                     key={ps.id}
-                    className={`flex items-center justify-between p-3 rounded-xl border cursor-pointer ${
-                      form.preset === ps.id
-                        ? 'border-emerald-500 bg-emerald-500/10'
-                        : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
+                    type="button"
+                    onClick={() => setForm({ ...form, preset: ps.id })}
+                    className={`px-2.5 py-2 rounded-lg border text-center transition ${
+                      selected
+                        ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300 font-semibold'
+                        : 'border-slate-800 bg-slate-950 text-slate-300 hover:border-slate-700'
                     }`}
                   >
-                    <div className="flex items-center gap-3">
-                      <input
-                        type="radio"
-                        name="preset"
-                        checked={form.preset === ps.id}
-                        onChange={() => setForm({ ...form, preset: ps.id })}
-                        className="accent-emerald-500"
-                      />
-                      <div>
-                        <div className="font-semibold text-white">{ps.label}</div>
-                        <div className="text-slate-400">
-                          {ps.resolution} • {ps.dpi} DPI • {ps.soc}
-                        </div>
-                      </div>
-                    </div>
-                  </label>
+                    <div className="text-xs truncate">{shortLabel}</div>
+                    <div className="text-[10px] text-slate-500 truncate">{ps.resolution}</div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* 3. Quốc gia + Proxy cùng 1 hàng */}
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-slate-300 font-medium mb-1.5">Quốc gia / SIM</label>
+              <select
+                value={form.country}
+                onChange={(e) => applyCountry(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 focus:border-emerald-500 focus:outline-none text-xs text-white"
+              >
+                {Object.entries(COUNTRY_PRESETS).map(([code, cp]) => (
+                  <option key={code} value={code}>
+                    {cp.label}
+                  </option>
                 ))}
-              </div>
+              </select>
+            </div>
+            <div>
+              <label className="block text-slate-300 font-medium mb-1.5">Proxy</label>
+              <select
+                value={form.proxy}
+                onChange={(e) => setForm({ ...form, proxy: e.target.value })}
+                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 focus:border-emerald-500 focus:outline-none text-xs text-white"
+              >
+                <option value="">Không dùng (Direct)</option>
+                {proxies.map((px) => (
+                  <option key={px.id} value={`${px.protocol}://${px.host}:${px.port}`}>
+                    {px.name} ({px.host}:{px.port})
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {/* Tác vụ nhanh chỉ hiện khi đang Sửa máy */}
+          {isEdit && (
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await onNewIdentity(initialPhone.id);
+                  if (res) setSimPreview(res);
+                }}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300"
+              >
+                <RefreshCw className="w-3 h-3" /> Đổi IMEI/SIM mới
+              </button>
+              {onApplyIdentityLive && (
+                <button
+                  type="button"
+                  onClick={() => onApplyIdentityLive(initialPhone.id)}
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/35 text-cyan-300"
+                >
+                  <Zap className="w-3 h-3" /> Áp dụng nóng
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onFollowNetwork(initialPhone.id)}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200"
+              >
+                Khớp vùng Proxy
+              </button>
+              {onRotateProxy && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const updated = await onRotateProxy(initialPhone.id);
+                    if (updated) setForm((prev) => ({ ...prev, proxy: updated.proxy }));
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200"
+                >
+                  Xoay Proxy
+                </button>
+              )}
             </div>
           )}
 
-          {tab === 'sim' && (
-            <div className="space-y-4">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-slate-400 mb-1">Quốc gia</label>
-                  <select
-                    value={form.country}
-                    onChange={(e) => {
-                      const c = e.target.value;
-                      const cp = COUNTRY_PRESETS[c] || COUNTRY_PRESETS.JP;
-                      setCityPreset(c, cp.locale, cp.tz, cp.carrier, cp.lat, cp.lon);
-                    }}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800"
-                  >
-                    {Object.entries(COUNTRY_PRESETS).map(([code, cp]) => (
-                      <option key={code} value={code}>
-                        {cp.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-slate-400 mb-1">Nhà mạng (Carrier)</label>
-                  <input
-                    type="text"
-                    value={form.carrier}
-                    onChange={(e) => setForm({ ...form, carrier: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-400 mb-1">Ngôn ngữ (Locale)</label>
-                  <input
-                    type="text"
-                    value={form.locale}
-                    onChange={(e) => setForm({ ...form, locale: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-400 mb-1">Múi giờ (Timezone)</label>
-                  <input
-                    type="text"
-                    value={form.timezone}
-                    onChange={(e) => setForm({ ...form, timezone: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800"
-                  />
-                </div>
-              </div>
+          {/* 4. Gập gọn: Tùy chỉnh nâng cao (mặc định ĐÓNG để cực kỳ đơn giản) */}
+          <div className="border-t border-slate-800/80 pt-3">
+            <button
+              type="button"
+              onClick={() => setShowAdvanced((v) => !v)}
+              className="flex items-center justify-between w-full text-left text-slate-400 hover:text-slate-200 transition py-0.5"
+            >
+              <span className="flex items-center gap-1.5 font-medium">
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                Tùy chỉnh nâng cao (Động cơ, Thư mục, Uptime, GPS...)
+              </span>
+              {showAdvanced ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+            </button>
 
-              {mode === 'edit' && (
-                <div className="p-3.5 rounded-xl border border-slate-800 bg-slate-950/70 space-y-2">
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <span className="font-medium text-slate-200">Thông số SIM / Modem hiện tại</span>
-                    <div className="flex items-center gap-2">
+            {showAdvanced && (
+              <div className="mt-3 space-y-3 p-3 rounded-lg bg-slate-950/70 border border-slate-800/80">
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-slate-400 mb-1">Động cơ chạy</label>
+                    <select
+                      value={form.runtime}
+                      disabled={isEdit}
+                      onChange={(e) => {
+                        const rt = e.target.value;
+                        setForm({
+                          ...form,
+                          runtime: rt,
+                          platform: rt === 'qemu-redroid' ? 'android14-qemu' : 'android-35',
+                        });
+                      }}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 disabled:opacity-60"
+                    >
+                      <option value="qemu-redroid">QEMU Android 14 (Nhanh)</option>
+                      <option value="avd">AVD Android 15</option>
+                      <option value="adb">Máy thật / ADB</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Uptime (10–30 ngày)</label>
+                    <div className="flex gap-1">
+                      <input
+                        type="number"
+                        min={10}
+                        max={30}
+                        value={form.uptime_days}
+                        onChange={(e) => setForm({ ...form, uptime_days: e.target.value })}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 font-mono"
+                      />
                       <button
                         type="button"
-                        onClick={async () => {
-                          const res = await onNewIdentity(initialPhone.id);
-                          if (res) setSimPreview(res);
-                        }}
-                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300"
+                        onClick={() => setForm({ ...form, uptime_days: 10 + Math.floor(Math.random() * 21) })}
+                        className="px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-400"
+                        title="Random 10–30 ngày"
                       >
-                        <RefreshCw className="w-3 h-3" /> Đổi danh tính ngẫu nhiên
+                        <RefreshCw className="w-3 h-3" />
                       </button>
-                      {onApplyIdentityLive && (
-                        <button
-                          type="button"
-                          onClick={() => onApplyIdentityLive(initialPhone.id)}
-                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/35 text-cyan-300"
-                        >
-                          <Zap className="w-3 h-3" /> Áp dụng ngay vào máy đang chạy
-                        </button>
-                      )}
                     </div>
                   </div>
-                  <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px] text-slate-400">
-                    <div>IMEI: <span className="text-slate-200">{simPreview.imei || 'chưa sinh'}</span></div>
-                    <div>IMSI: <span className="text-slate-200">{simPreview.imsi || 'chưa sinh'}</span></div>
-                    <div>ICCID: <span className="text-slate-200">{simPreview.iccid || 'chưa sinh'}</span></div>
-                    <div>SĐT: <span className="text-slate-200">{simPreview.msisdn || 'chưa sinh'}</span></div>
-                    <div>MAC: <span className="text-slate-200">{simPreview.mac || 'auto'}</span></div>
-                    <div>Serial: <span className="text-slate-200">{simPreview.serial || 'auto'}</span></div>
+                </div>
+
+                {form.runtime === 'adb' && (
+                  <div>
+                    <label className="block text-slate-400 mb-1">ADB Serial</label>
+                    <input
+                      type="text"
+                      placeholder="VD: 127.0.0.1:6201 hoặc R3CW..."
+                      value={form.adb_serial}
+                      onChange={(e) => setForm({ ...form, adb_serial: e.target.value })}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 font-mono"
+                    />
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-slate-400 mb-1">Thư mục</label>
+                    <input
+                      type="text"
+                      placeholder="VD: tiktok-jp"
+                      value={form.folder}
+                      onChange={(e) => setForm({ ...form, folder: e.target.value })}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Bộ dịch ARM</label>
+                    <select
+                      value={form.arm_mode}
+                      onChange={(e) => setForm({ ...form, arm_mode: e.target.value })}
+                      className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800"
+                    >
+                      <option value="ndk-arm64">ARM64 (Khuyên dùng)</option>
+                      <option value="houdini-arm32-64">ARM64 + ARM32</option>
+                      <option value="x86-only">Chỉ x86_64</option>
+                    </select>
                   </div>
                 </div>
-              )}
-            </div>
-          )}
 
-          {tab === 'gps' && (
-            <div className="space-y-4">
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => setForm({ ...form, gps_lat: 35.6762, gps_lon: 139.6503 })}
-                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700"
-                >
-                  🇯🇵 Tokyo (35.6762, 139.6503)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setForm({ ...form, gps_lat: 40.7128, gps_lon: -74.006 })}
-                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700"
-                >
-                  🇺🇸 New York (40.7128, -74.0060)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setForm({ ...form, gps_lat: 21.0278, gps_lon: 105.8342 })}
-                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700"
-                >
-                  🇻🇳 Hà Nội (21.0278, 105.8342)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setForm({ ...form, gps_lat: 10.8231, gps_lon: 106.6297 })}
-                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700"
-                >
-                  🇻🇳 TP.HCM (10.8231, 106.6297)
-                </button>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-slate-400 mb-1">Vĩ độ (Latitude)</label>
-                  <input
-                    type="number"
-                    step="0.0001"
-                    value={form.gps_lat}
-                    onChange={(e) => setForm({ ...form, gps_lat: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-400 mb-1">Kinh độ (Longitude)</label>
-                  <input
-                    type="number"
-                    step="0.0001"
-                    value={form.gps_lon}
-                    onChange={(e) => setForm({ ...form, gps_lon: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono"
-                  />
-                </div>
-              </div>
-              {mode === 'edit' && (
-                <button
-                  type="button"
-                  onClick={() => onApplyGps(initialPhone.id, Number(form.gps_lat), Number(form.gps_lon))}
-                  className="px-4 py-2 rounded-lg bg-cyan-600/25 hover:bg-cyan-600/40 text-cyan-200 font-medium"
-                >
-                  Gửi tọa độ GPS này vào máy đang chạy
-                </button>
-              )}
-            </div>
-          )}
-
-          {tab === 'proxy' && (
-            <div className="space-y-4">
-              <div>
-                <label className="block text-slate-400 mb-1">Chọn Proxy từ danh sách</label>
-                <select
-                  value={form.proxy}
-                  onChange={(e) => setForm({ ...form, proxy: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm"
-                >
-                  <option value="">Direct (Không dùng Proxy)</option>
-                  {proxies.map((px) => (
-                    <option key={px.id} value={`${px.protocol}://${px.host}:${px.port}`}>
-                      {px.name} — {px.protocol}://{px.host}:{px.port}
-                      {px.country ? ` [${px.country}]` : ''}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-slate-400 mb-1">
-                  Danh sách Proxy xoay (Proxy Rotation — mỗi dòng 1 URL)
-                </label>
-                <textarea
-                  rows={3}
-                  placeholder="http://1.2.3.4:8080&#10;socks5://5.6.7.8:1080"
-                  value={form.proxyRotationText}
-                  onChange={(e) => setForm({ ...form, proxyRotationText: e.target.value })}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono text-xs"
-                />
-              </div>
-              {mode === 'edit' && (
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    onClick={() => onFollowNetwork(initialPhone.id)}
-                    className="px-4 py-2 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 font-medium"
-                  >
-                    Khớp vùng / múi giờ / GPS tự động theo Proxy
-                  </button>
-                  {onRotateProxy && (
+                {isEdit && (
+                  <>
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-slate-400 mb-1">Nhà mạng</label>
+                        <input
+                          type="text"
+                          value={form.carrier}
+                          onChange={(e) => setForm({ ...form, carrier: e.target.value })}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-slate-400 mb-1">Múi giờ</label>
+                        <input
+                          type="text"
+                          value={form.timezone}
+                          onChange={(e) => setForm({ ...form, timezone: e.target.value })}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-slate-400 mb-1">Vĩ độ (GPS Lat)</label>
+                        <input
+                          type="number"
+                          step="0.0001"
+                          value={form.gps_lat}
+                          onChange={(e) => setForm({ ...form, gps_lat: e.target.value })}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-slate-400 mb-1">Kinh độ (GPS Lon)</label>
+                        <input
+                          type="number"
+                          step="0.0001"
+                          value={form.gps_lon}
+                          onChange={(e) => setForm({ ...form, gps_lon: e.target.value })}
+                          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 font-mono"
+                        />
+                      </div>
+                    </div>
                     <button
                       type="button"
-                      onClick={async () => {
-                        const updated = await onRotateProxy(initialPhone.id);
-                        if (updated) setForm((prev) => ({ ...prev, proxy: updated.proxy }));
-                      }}
-                      className="px-4 py-2 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/35 text-cyan-300 font-medium"
+                      onClick={() => onApplyGps(initialPhone.id, Number(form.gps_lat), Number(form.gps_lon))}
+                      className="w-full py-1.5 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/35 text-cyan-200 font-medium"
                     >
-                      Xoay sang Proxy kế tiếp
+                      Gửi tọa độ GPS này vào máy đang chạy
                     </button>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-
-          {tab === 'apps' && mode === 'edit' && (
-            <div className="space-y-3">
-              <div className="text-slate-400">
-                Chọn ứng dụng từ Kho APK để cài trực tiếp lên máy này:
-              </div>
-              {apps.length === 0 ? (
-                <div className="p-6 text-center rounded-xl border border-dashed border-slate-800 text-slate-500">
-                  Kho APK đang trống. Hãy thêm file `.apk` ở mục "Kho APK" bên trái.
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  {apps.map((a) => (
-                    <div
-                      key={a.id}
-                      className="flex items-center justify-between p-3 rounded-xl border border-slate-800 bg-slate-950/60"
-                    >
-                      <div>
-                        <div className="font-medium text-white">{a.name}</div>
-                        <div className="text-[11px] text-slate-500">
-                          {(a.size_bytes / (1024 * 1024)).toFixed(2)} MB
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => onInstallApkFromCatalog(a.id, [initialPhone.id])}
-                        className="px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 text-emerald-300 font-medium"
-                      >
-                        Cài lên máy này
-                      </button>
+                    <div className="grid grid-cols-2 gap-1 font-mono text-[10px] text-slate-400 pt-1 border-t border-slate-800">
+                      <div>IMEI: <span className="text-slate-200">{simPreview.imei || 'auto'}</span></div>
+                      <div>IMSI: <span className="text-slate-200">{simPreview.imsi || 'auto'}</span></div>
+                      <div>ICCID: <span className="text-slate-200">{simPreview.iccid || 'auto'}</span></div>
+                      <div>Serial: <span className="text-slate-200">{simPreview.serial || 'auto'}</span></div>
                     </div>
-                  ))}
+                  </>
+                )}
+
+                <div>
+                  <label className="block text-slate-400 mb-1">Ghi chú</label>
+                  <input
+                    type="text"
+                    placeholder="Ghi chú ngắn (tùy chọn)"
+                    value={form.notes}
+                    onChange={(e) => setForm({ ...form, notes: e.target.value })}
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800"
+                  />
                 </div>
-              )}
-            </div>
-          )}
+              </div>
+            )}
+
+            {/* Mục cài APK nhanh khi sửa máy */}
+            {isEdit && (
+              <div className="mt-2 pt-2 border-t border-slate-800/60">
+                <button
+                  type="button"
+                  onClick={() => setShowApks((v) => !v)}
+                  className="flex items-center justify-between w-full text-left text-slate-400 hover:text-slate-200 transition py-0.5"
+                >
+                  <span className="flex items-center gap-1.5 font-medium">
+                    <Package className="w-3.5 h-3.5" />
+                    Cài APK từ Kho ({apps.length})
+                  </span>
+                  {showApks ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+                </button>
+                {showApks && (
+                  <div className="mt-2 space-y-1.5">
+                    {apps.length === 0 ? (
+                      <div className="p-3 text-center rounded-lg border border-dashed border-slate-800 text-slate-500">
+                        Kho APK đang trống.
+                      </div>
+                    ) : (
+                      apps.map((a) => (
+                        <div
+                          key={a.id}
+                          className="flex items-center justify-between px-3 py-2 rounded-lg border border-slate-800 bg-slate-950/70"
+                        >
+                          <span className="text-slate-200 truncate">{a.name}</span>
+                          <button
+                            type="button"
+                            onClick={() => onInstallApkFromCatalog(a.id, [initialPhone.id])}
+                            className="px-2.5 py-1 rounded bg-emerald-600/25 hover:bg-emerald-600/40 text-emerald-300 shrink-0"
+                          >
+                            Cài
+                          </button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Footer */}
         <div className="flex items-center justify-between px-5 py-3.5 border-t border-slate-800 bg-slate-950/70 text-xs">
-          {mode === 'create' ? (
-            <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+          {!isEdit ? (
+            <label className="flex items-center gap-2 text-slate-300 cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={form.autoStart}
                 onChange={(e) => setForm({ ...form, autoStart: e.target.checked })}
                 className="accent-emerald-500"
               />
-              Tự động khởi chạy máy ngay sau khi tạo
+              Mở máy luôn
             </label>
           ) : (
-            <span className="text-slate-500 font-mono">ID: {initialPhone.id}</span>
+            <span className="text-slate-500 font-mono text-[11px] truncate max-w-[160px]">
+              ID: {initialPhone.id.slice(0, 8)}
+            </span>
           )}
           <div className="flex gap-2">
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200"
+              disabled={busy}
+              className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200"
             >
               Hủy
             </button>
             <button
               type="submit"
-              className="px-5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold"
+              disabled={busy}
+              className="px-5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-semibold"
             >
-              {mode === 'create' ? 'Tạo máy' : 'Lưu cấu hình'}
+              {busy ? 'Đang tạo...' : isEdit ? 'Lưu' : 'Tạo máy'}
             </button>
           </div>
         </div>
