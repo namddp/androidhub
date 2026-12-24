@@ -34,6 +34,8 @@ export default function PhoneModal({
   onInstallApkFromCatalog,
 }) {
   const [tab, setTab] = useState('general');
+  const defaultRuntime =
+    initialPhone?.runtime || (vmStatus?.qemu_redroid_bootable ? 'qemu-redroid' : 'avd');
   const [form, setForm] = useState({
     name: initialPhone?.name || '',
     folder: initialPhone?.folder || '',
@@ -45,10 +47,11 @@ export default function PhoneModal({
       }
     })(),
     notes: initialPhone?.notes || '',
-    runtime: initialPhone?.runtime || 'avd',
+    runtime: defaultRuntime,
     adb_serial: initialPhone?.adb_serial || '',
     preset: initialPhone?.preset || 'poco-f6',
-    platform: initialPhone?.platform || 'android-35',
+    platform:
+      initialPhone?.platform || (defaultRuntime === 'qemu-redroid' ? 'android14-qemu' : 'android-35'),
     arm_mode: initialPhone?.arm_mode || 'ndk-arm64',
     uptime_days: initialPhone?.uptime_days ?? (10 + Math.floor(Math.random() * 21)),
     country: initialPhone?.country || 'JP',
@@ -204,14 +207,21 @@ export default function PhoneModal({
                 <select
                   value={form.runtime}
                   disabled={mode === 'edit'}
-                  onChange={(e) => setForm({ ...form, runtime: e.target.value })}
+                  onChange={(e) => {
+                    const rt = e.target.value;
+                    setForm({
+                      ...form,
+                      runtime: rt,
+                      platform: rt === 'qemu-redroid' ? 'android14-qemu' : 'android-35',
+                    });
+                  }}
                   className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm disabled:opacity-60"
                 >
-                  <option value="avd">QEMU-AVD WHPX (scrcpy + resetprop + ARM64 — Sẵn sàng)</option>
-                  <option value="adb">Máy thật / ADB có sẵn</option>
                   <option value="qemu-redroid">
-                    QEMU Standalone WHPX ({vmStatus?.qemu_ready && (vmStatus?.iso_ready || vmStatus?.rootfs_ready) ? 'Sẵn sàng' : 'Cần nạp ISO trong tab VM'})
+                    QEMU-Redroid Android 14 ({vmStatus?.qemu_redroid_bootable ? 'Nhanh ~14s • Kernel 6.6.63 + LUKS — Sẵn sàng' : 'Chưa có bộ ảnh VM'})
                   </option>
+                  <option value="avd">QEMU-AVD Android 15 (Google APIs • Resetprop)</option>
+                  <option value="adb">Máy thật / ADB có sẵn</option>
                 </select>
               </div>
               {form.runtime === 'adb' && (
@@ -257,12 +267,18 @@ export default function PhoneModal({
                   <label className="block text-slate-400 mb-1">Phiên bản Android</label>
                   <select
                     value={form.platform}
-                    disabled={mode === 'edit'}
+                    disabled={mode === 'edit' || form.runtime === 'qemu-redroid'}
                     onChange={(e) => setForm({ ...form, platform: e.target.value })}
                     className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 disabled:opacity-60"
                   >
-                    <option value="android-35">Android 15 (Google APIs • Root + Resetprop)</option>
-                    <option value="android-37.0">Android 16/17 (Google Play Store)</option>
+                    {form.runtime === 'qemu-redroid' ? (
+                      <option value="android14-qemu">Android 14 (QEMU-Redroid • Kernel 6.6.63 + LUKS)</option>
+                    ) : (
+                      <>
+                        <option value="android-35">Android 15 (Google APIs • Root + Resetprop)</option>
+                        <option value="android-37.0">Android 16/17 (Google Play Store)</option>
+                      </>
+                    )}
                   </select>
                 </div>
                 <div>

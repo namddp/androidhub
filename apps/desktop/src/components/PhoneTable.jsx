@@ -352,10 +352,11 @@ export default function PhoneTable({
                         </button>
                         <button
                           onClick={() => onOpenScreen(p)}
-                          className="p-1.5 rounded-md bg-cyan-600/20 hover:bg-cyan-600/35 text-cyan-300"
-                          title="Mở cửa sổ màn hình scrcpy"
+                          className="px-2 py-1 rounded-md bg-cyan-600/20 hover:bg-cyan-600/35 text-cyan-300 font-medium flex items-center gap-1"
+                          title="Mở cửa sổ màn hình máy ảo (scrcpy)"
                         >
                           <Monitor className="w-3.5 h-3.5" />
+                          <span>Màn hình</span>
                         </button>
                         <button
                           onClick={() => onOpenControl(p)}

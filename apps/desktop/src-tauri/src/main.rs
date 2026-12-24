@@ -322,9 +322,10 @@ async fn phone_start(state: State<'_, AppState>, id: String) -> Result<(), Strin
         let rt = p_clone.runtime.clone();
         let ser = p_clone.adb_serial.clone();
         let title = format!("{} [{}]", p_clone.name, p_clone.preset);
+        let muted = p_clone.muted;
         let _ = tauri::async_runtime::spawn_blocking(move || {
             if let Ok(serial) = adb::resolve_online_serial(&rt, &ser) {
-                let _ = phone_runtime::launch_scrcpy_for_phone(&rv, &pid_c, &serial, &title);
+                let _ = phone_runtime::launch_scrcpy_for_phone_opts(&rv, &pid_c, &serial, &title, muted);
             }
         })
         .await;
@@ -344,11 +345,12 @@ async fn phone_open_screen(state: State<'_, AppState>, id: String) -> Result<(),
                 .ok_or_else(|| "Không tìm thấy điện thoại".to_string())?
         };
         let serial = adb::resolve_online_serial(&phone.runtime, &phone.adb_serial)?;
-        phone_runtime::launch_scrcpy_for_phone(
+        phone_runtime::launch_scrcpy_for_phone_opts(
             &st.running_viewers,
             &phone.id,
             &serial,
             &format!("{} [{}]", phone.name, phone.preset),
+            phone.muted,
         )?;
         Ok(())
     })

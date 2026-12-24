@@ -283,14 +283,19 @@ pub fn resolve_online_serial(runtime: &str, stored_serial: &str) -> Result<Strin
     if stored_serial.trim().is_empty() {
         return Err("Chưa gắn ADB serial cho thiết bị này.".to_string());
     }
-    // For TCP ADB targets (e.g. QEMU-Redroid 127.0.0.1:6300), auto-connect if not yet attached
+    // For TCP ADB targets (e.g. QEMU-Redroid 127.0.0.1:6300), disconnect stale offline entries and auto-connect
     if stored_serial.contains(':') {
-        let already_online = list_adb_devices()
-            .unwrap_or_default()
+        let existing = list_adb_devices().unwrap_or_default();
+        let already_online = existing
             .iter()
             .any(|d| d.serial == stored_serial && d.state == "device");
         if !already_online {
             if let Ok(adb) = find_adb() {
+                if existing.iter().any(|d| d.serial == stored_serial) {
+                    let mut disc = hidden_command(&adb);
+                    disc.args(["disconnect", stored_serial]);
+                    let _ = run_command_with_timeout(&mut disc, 3);
+                }
                 let mut cmd = hidden_command(&adb);
                 cmd.args(["connect", stored_serial]);
                 let _ = run_command_with_timeout(&mut cmd, 4);
@@ -542,6 +547,31 @@ pub fn adb_set_timezone(serial: &str, timezone: &str) -> Result<(), String> {
     let _ = adb_shell_timeout(serial, &["setprop", "persist.sys.timezone", timezone], 8);
     let _ = adb_shell_timeout(serial, &["service", "call", "alarm", "3", "s16", timezone], 8);
     Ok(())
+}
+
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut code).is_ok();
+            let _ = CloseHandle(handle);
+            // STILL_ACTIVE == 259
+            return ok && code == 259;
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
 }
 
 pub fn kill_pid(pid: u32) {

@@ -167,12 +167,12 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!phones.some((p) => p.state === 'booting')) return;
+    if (tab !== 'phones' && !phones.some((p) => p.state === 'booting')) return;
     const interval = setInterval(() => {
       invoke('phones_list').then(setPhones).catch(() => {});
     }, 3000);
     return () => clearInterval(interval);
-  }, [phones]);
+  }, [tab, phones.length]);
 
   // Phone Actions
   const handleSaveCreatePhone = async (payload) => {
@@ -253,9 +253,13 @@ export default function App() {
   };
 
   const handleOpenScreen = async (p) => {
+    if (p.runtime !== 'adb' && p.state === 'stopped') {
+      notify('error', `Máy "${p.name}" đang dừng. Hãy bấm nút "Mở" trước rồi đợi ~15-20 giây để màn hình tự bật lên.`);
+      return;
+    }
     try {
       await invoke('phone_open_screen', { id: p.id });
-      notify('success', `Đã mở cửa sổ scrcpy cho "${p.name}".`);
+      notify('success', `Đã mở cửa sổ màn hình cho "${p.name}".`);
     } catch (err) {
       notify('error', String(err));
     }

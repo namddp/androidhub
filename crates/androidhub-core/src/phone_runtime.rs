@@ -220,32 +220,111 @@ pub fn apply_proxy_live(
     Ok(local_port)
 }
 
+pub fn build_scrcpy_args(serial: &str, title: &str, no_audio: bool) -> Vec<String> {
+    let mut args = vec![
+        "-s".to_string(),
+        serial.to_string(),
+        "--max-size=1024".to_string(),
+        "--max-fps=30".to_string(),
+        "--video-bit-rate=4M".to_string(),
+        "--window-title".to_string(),
+        title.to_string(),
+        "--window-width".to_string(),
+        "380".to_string(),
+        "--stay-awake".to_string(),
+    ];
+    if no_audio {
+        args.push("--no-audio".to_string());
+    } else {
+        // Redroid Android 14 ships AAC/FLAC encoders (not Opus); scrcpy 5.x defaults to Opus and crashes without this.
+        args.push("--audio-codec=aac".to_string());
+    }
+    args
+}
+
+fn spawn_scrcpy_once(scrcpy: &Path, args: &[String]) -> Result<(u32, Option<String>), String> {
+    use std::fs::File;
+    use std::process::Stdio;
+
+    let log_path = std::env::temp_dir().join(format!(
+        "ah_scrcpy_{}.log",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut cmd = std::process::Command::new(scrcpy);
+    cmd.args(args);
+    if let Some(dir) = scrcpy.parent() {
+        cmd.current_dir(dir);
+    }
+    if let Ok(adb_bin) = adb::find_adb() {
+        cmd.env("ADB", adb_bin);
+    }
+    if let Ok(err_file) = File::create(&log_path) {
+        if let Ok(out_file) = err_file.try_clone() {
+            cmd.stdout(Stdio::from(out_file));
+        }
+        cmd.stderr(Stdio::from(err_file));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Không mở được cửa sổ scrcpy: {e}"))?;
+    let pid = child.id();
+
+    // Detect immediate startup crash (e.g. missing audio codec or disconnected ADB) within 1.8s
+    for _ in 0..18 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Ok(Some(status)) = child.try_wait() {
+            let log_text = std::fs::read_to_string(&log_path).unwrap_or_default();
+            let _ = std::fs::remove_file(&log_path);
+            let tail: String = log_text
+                .lines()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" | ");
+            return Ok((
+                0,
+                Some(format!("scrcpy thoát sớm ({status}): {tail}")),
+            ));
+        }
+    }
+    Ok((pid, None))
+}
+
 pub fn launch_scrcpy_window(serial: &str, title: &str) -> Result<u32, String> {
+    launch_scrcpy_window_opts(serial, title, false)
+}
+
+pub fn launch_scrcpy_window_opts(serial: &str, title: &str, no_audio: bool) -> Result<u32, String> {
     let vm_env = qemu_runner::inspect_vm_environment();
     let scrcpy = if vm_env.scrcpy_ready {
         PathBuf::from(vm_env.scrcpy_path)
     } else {
         return Err("Chưa tìm thấy scrcpy.exe trong L:\\AndroidHubData\\bin".to_string());
     };
-    let mut cmd = std::process::Command::new(scrcpy);
-    cmd.args([
-        "-s",
-        serial,
-        "--window-title",
-        title,
-        "--window-width",
-        "370",
-        "--stay-awake",
-    ]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+
+    let primary_args = build_scrcpy_args(serial, title, no_audio);
+    let (pid, early_err) = spawn_scrcpy_once(&scrcpy, &primary_args)?;
+    if early_err.is_none() && pid > 0 {
+        return Ok(pid);
     }
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("Không mở được cửa sổ scrcpy: {e}"))?;
-    Ok(child.id())
+    if !no_audio {
+        // Automatic fallback to --no-audio (e.g. Android < 11 or audio HAL error)
+        let fallback_args = build_scrcpy_args(serial, title, true);
+        let (fb_pid, fb_err) = spawn_scrcpy_once(&scrcpy, &fallback_args)?;
+        if fb_err.is_none() && fb_pid > 0 {
+            return Ok(fb_pid);
+        }
+        return Err(fb_err.unwrap_or_else(|| early_err.unwrap_or_else(|| "scrcpy thoát bất ngờ".into())));
+    }
+    Err(early_err.unwrap_or_else(|| "scrcpy thoát bất ngờ".into()))
 }
 
 /// Replaces any existing scrcpy viewer for `phone_id` to prevent orphaned duplicate windows.
@@ -255,10 +334,20 @@ pub fn launch_scrcpy_for_phone(
     serial: &str,
     title: &str,
 ) -> Result<u32, String> {
+    launch_scrcpy_for_phone_opts(running_viewers, phone_id, serial, title, false)
+}
+
+pub fn launch_scrcpy_for_phone_opts(
+    running_viewers: &Arc<Mutex<HashMap<String, u32>>>,
+    phone_id: &str,
+    serial: &str,
+    title: &str,
+    no_audio: bool,
+) -> Result<u32, String> {
     if let Some(old_pid) = running_viewers.lock().unwrap().remove(phone_id) {
         adb::kill_pid(old_pid);
     }
-    let pid = launch_scrcpy_window(serial, title)?;
+    let pid = launch_scrcpy_window_opts(serial, title, no_audio)?;
     running_viewers.lock().unwrap().insert(phone_id.to_string(), pid);
     Ok(pid)
 }
@@ -914,21 +1003,26 @@ pub fn spawn_boot_provisioner(
 
         match apply_res {
             Ok(true) => {
-                for _ in 0..12 {
+                // Wait briefly for zygote teardown, then poll launcher/systemui/phone until UI is back
+                for _ in 0..4 {
                     if cancel.load(Ordering::SeqCst) {
                         return;
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
-                for _ in 0..20 {
+                for _ in 0..25 {
                     if cancel.load(Ordering::SeqCst) {
                         return;
                     }
                     let s2 = serial.clone();
                     let ready = tokio::task::spawn_blocking(move || {
-                        adb::adb_shell_timeout(&s2, &["pidof", "com.android.phone"], 5)
-                            .map(|v| !v.trim().is_empty())
-                            .unwrap_or(false)
+                        let ui = adb::adb_shell_timeout(
+                            &s2,
+                            &["pidof", "com.android.launcher3", "com.android.systemui", "com.android.phone"],
+                            5,
+                        )
+                        .unwrap_or_default();
+                        !ui.trim().is_empty()
                     })
                     .await
                     .unwrap_or(false);
@@ -937,7 +1031,7 @@ pub fn spawn_boot_provisioner(
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             }
             Ok(false) => {}
             Err(err) => {
@@ -1012,7 +1106,25 @@ pub fn spawn_boot_provisioner(
 
         if open_scrcpy {
             let title = format!("{} [{}]", phone.name, phone.preset);
-            let _ = launch_scrcpy_for_phone(&running_viewers, &phone.id, &serial, &title);
+            let rv = running_viewers.clone();
+            let pid_s = phone.id.clone();
+            let ser_s = serial.clone();
+            let muted = phone.muted;
+            let scrcpy_res = tokio::task::spawn_blocking(move || {
+                launch_scrcpy_for_phone_opts(&rv, &pid_s, &ser_s, &title, muted)
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            if let Err(err) = scrcpy_res {
+                if let Ok(conn) = db_arc.lock() {
+                    db::log_event(
+                        &conn,
+                        "WARN",
+                        "scrcpy",
+                        &format!("Auto-open scrcpy failed for '{}': {err}", phone.name),
+                    );
+                }
+            }
         }
 
         if !cancel.load(Ordering::SeqCst) {
@@ -1027,4 +1139,25 @@ pub fn spawn_boot_provisioner(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrcpy_args_use_aac_and_safe_max_size() {
+        let args = build_scrcpy_args("127.0.0.1:6300", "POCO-F6-2 [poco-f6]", false);
+        assert!(args.contains(&"--audio-codec=aac".to_string()));
+        assert!(!args.contains(&"--no-audio".to_string()));
+        assert!(args.contains(&"--max-size=1024".to_string()));
+        assert!(args.contains(&"--max-fps=30".to_string()));
+    }
+
+    #[test]
+    fn scrcpy_args_respect_no_audio_fallback() {
+        let args = build_scrcpy_args("127.0.0.1:6300", "POCO-F6-2", true);
+        assert!(args.contains(&"--no-audio".to_string()));
+        assert!(!args.contains(&"--audio-codec=aac".to_string()));
+    }
 }

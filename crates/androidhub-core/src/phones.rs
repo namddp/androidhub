@@ -619,6 +619,21 @@ pub fn start_phone_process_with_proxy(
         .unwrap_or("a6:e8:d2:7e:b0:f4");
 
     if phone.runtime == "qemu-redroid" {
+        let existing_pid = running_map.lock().unwrap().get(&phone.id).copied();
+        if let Some(pid) = existing_pid {
+            if adb::is_pid_alive(pid) {
+                if !phone.adb_serial.trim().is_empty()
+                    && adb::resolve_online_serial("qemu-redroid", &phone.adb_serial).is_ok()
+                {
+                    let conn = db.lock().unwrap();
+                    let _ = set_phone_state(&conn, &phone.id, "running");
+                    return Ok(StartPhoneOutcome::AlreadyRunning);
+                }
+                return Ok(StartPhoneOutcome::Booting);
+            } else {
+                running_map.lock().unwrap().remove(&phone.id);
+            }
+        }
         let status = qemu_runner::inspect_vm_environment();
         if !status.qemu_ready {
             return Err(format!(
@@ -673,10 +688,16 @@ pub fn start_phone_process_with_proxy(
                 if luks_pipe.is_some() { Some(luks_path.as_path()) } else { None },
                 luks_pipe.as_deref(),
             );
-            let child = adb::hidden_command(&PathBuf::from(&status.qemu_path))
+            let mut child = adb::hidden_command(&PathBuf::from(&status.qemu_path))
                 .args(&args)
                 .spawn()
                 .map_err(|e| format!("Không chạy được QEMU: {e}"))?;
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            if let Ok(Some(exit_st)) = child.try_wait() {
+                return Err(format!(
+                    "QEMU thoát ngay khi khởi động ({exit_st}). Kiểm tra xem ổ data.qcow2 có đang bị máy khác khóa không."
+                ));
+            }
             running_map.lock().unwrap().insert(phone.id.clone(), child.id());
         } else if status.iso_ready {
             if !status.qemu_img_path.is_empty() {
@@ -771,6 +792,13 @@ pub fn stop_phone_process(
     }
     if let Some(pid) = running_map.lock().unwrap().remove(&phone.id) {
         adb::kill_pid(pid);
+    }
+    if phone.adb_serial.contains(':') {
+        if let Ok(adb_bin) = adb::find_adb() {
+            let mut disc = adb::hidden_command(&adb_bin);
+            disc.args(["disconnect", &phone.adb_serial]);
+            let _ = adb::run_command_with_timeout(&mut disc, 3);
+        }
     }
     let conn = db.lock().unwrap();
     set_phone_state(&conn, &phone.id, "stopped")
