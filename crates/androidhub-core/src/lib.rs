@@ -403,6 +403,8 @@ mod tests {
         std::fs::write(lib64.join("libndk_translation.so"), b"elf").unwrap();
         assert!(phone_runtime::berberis_pack_system_dir(&fake_pack).is_none());
         std::fs::write(lib64.join("libb35.so"), b"elf").unwrap();
+        assert!(phone_runtime::berberis_pack_system_dir(&fake_pack).is_none());
+        std::fs::write(lib64.join("libberberis_exec_region.so"), b"elf").unwrap();
         assert!(phone_runtime::berberis_pack_system_dir(&fake_pack).is_some());
         let _ = std::fs::remove_dir_all(&fake_pack);
     }

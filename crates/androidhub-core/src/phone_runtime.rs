@@ -765,6 +765,9 @@ fn apply_identity_with_resetprop(
     lines.push(format!("$RP gsm.operator.numeric '{mcc}{mnc}'"));
     lines.push(format!("$RP gsm.sim.operator.iso-country '{iso}'"));
     lines.push(format!("$RP gsm.operator.iso-country '{iso}'"));
+    if is_redroid {
+        let _ = sync_gralloc_gbm_patch_if_needed(&adb_bin, serial);
+    }
     if phone.arm_mode == "x86-only" {
         lines.push("$RP ro.enable.native.bridge.exec '0'".to_string());
     } else {
@@ -986,7 +989,11 @@ pub fn build_battery_daemon_script(initial_level: u8) -> String {
            dumpsys battery set ac \"$AC\" >/dev/null 2>&1\n\
            dumpsys battery set present 1 >/dev/null 2>&1\n\
          }}\n\
-         apply_batt {lvl} {init_charging}\n\
+         for _i in 1 2 3 4 5 6 7 8; do\n\
+           apply_batt {lvl} {init_charging}\n\
+           dumpsys battery 2>/dev/null | grep -q \"level: {lvl}\" && break\n\
+           sleep 1\n\
+         done\n\
          nohup sh -c '\n\
            echo $$ > /data/local/tmp/ah_battery_sim.pid\n\
            LVL={lvl}\n\
@@ -1104,11 +1111,82 @@ EOF_HAPD\n\
     )
 }
 
+/// Expected MD5 of the patched `/vendor/lib64/hw/gralloc.gbm.so` that:
+/// 1. Maps `HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED` (`0x22`) to `GBM_FORMAT_ABGR8888` (`bpp=4`).
+/// 2. Rejects unsupported formats and `YV12` cleanly (`EINVAL`) instead of passing `0`
+///    (`GBM_BO_FORMAT_XRGB8888`) and crashing `allocator@2.0-service` with `SIGFPE`, and guides
+///    ARM64 video players like TikTok's `libttmplayer.so` onto their hardware OpenGL ES shader path
+///    instead of the buggy CPU `YV12` `ANativeWindow_lock` blit path (`VOutle2` `SIGSEGV`).
+pub const GRALLOC_GBM_PATCHED_MD5: &str = "af6e1afa35f1968b27ee3ddcaeb35fd7";
+
+/// Locates the staged patched `gralloc.gbm.so` under `<vm-pack>/berberis/vendor/lib64/hw/gralloc.gbm.so`.
+pub fn gralloc_gbm_patch_path(vm_pack_dir: &Path) -> Option<PathBuf> {
+    let p = vm_pack_dir
+        .join("berberis")
+        .join("vendor")
+        .join("lib64")
+        .join("hw")
+        .join("gralloc.gbm.so");
+    if p.exists() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// Idempotently deploys the patched `gralloc.gbm.so` to `/vendor/lib64/hw/gralloc.gbm.so`
+/// on `qemu-redroid` guests and restarts `vendor.gralloc-2-0` when updated.
+#[allow(clippy::ptr_arg)]
+fn sync_gralloc_gbm_patch_if_needed(adb_bin: &PathBuf, serial: &str) -> bool {
+    let check_cmd = format!(
+        "md5sum /vendor/lib64/hw/gralloc.gbm.so 2>/dev/null | grep -q '{GRALLOC_GBM_PATCHED_MD5}' && echo OK"
+    );
+    let check = adb::adb_shell_timeout(serial, &[&check_cmd], 8).unwrap_or_default();
+    if check.trim() == "OK" {
+        return true;
+    }
+
+    let pack_dir = PathBuf::from(crate::qemu_runner::inspect_vm_environment().vm_pack_dir);
+    let Some(local_so) = gralloc_gbm_patch_path(&pack_dir) else {
+        return false;
+    };
+
+    let _ = adb::adb_shell_timeout(
+        serial,
+        &["mount -o rw,remount /vendor 2>/dev/null || mount -o rw,remount / 2>/dev/null || true"],
+        8,
+    );
+
+    let mut push_so = adb::hidden_command(adb_bin);
+    push_so.args([
+        "-s",
+        serial,
+        "push",
+        &local_so.to_string_lossy(),
+        "/vendor/lib64/hw/gralloc.gbm.so",
+    ]);
+    if adb::run_command_with_timeout(&mut push_so, 20).is_err() {
+        return false;
+    }
+
+    let _ = adb::adb_shell_timeout(
+        serial,
+        &[
+            "chmod 0644 /vendor/lib64/hw/gralloc.gbm.so && chown root:root /vendor/lib64/hw/gralloc.gbm.so && sync && setprop ctl.restart vendor.gralloc-2-0",
+        ],
+        10,
+    );
+    true
+}
+
 /// Locates the staged Berberis 0.2.3 + isolated `libb35.so` runtime pack under `<vm-pack>/berberis/system`.
 pub fn berberis_pack_system_dir(vm_pack_dir: &Path) -> Option<PathBuf> {
     let sys_dir = vm_pack_dir.join("berberis").join("system");
     let lib64 = sys_dir.join("lib64");
-    if lib64.join("libndk_translation.so").exists() && lib64.join("libb35.so").exists() {
+    if lib64.join("libndk_translation.so").exists()
+        && lib64.join("libb35.so").exists()
+        && lib64.join("libberberis_exec_region.so").exists()
+    {
         Some(sys_dir)
     } else {
         None
@@ -1121,12 +1199,10 @@ pub fn berberis_pack_system_dir(vm_pack_dir: &Path) -> Option<PathBuf> {
 /// remains completely untouched.
 #[allow(clippy::ptr_arg)]
 fn sync_berberis_translator_if_needed(adb_bin: &PathBuf, serial: &str) -> bool {
-    // Always remove libberberis_exec_region.so so Berberis 0.2.3 uses ExecRegionAnonymousFactory
-    // (avoids Android 14 linker64 fdsan abort during fork -> ResetAllExecRegions).
     let check = adb::adb_shell_timeout(
         serial,
         &[
-            "rm -f /system/lib64/libberberis_exec_region.so 2>/dev/null || true; [ -f /system/lib64/libb35.so ] && [ \"$(stat -c %s /system/lib64/libndk_translation.so 2>/dev/null || echo 0)\" -ge 3500000 ] && echo OK",
+            "[ -f /system/lib64/libb35.so ] && [ -f /system/lib64/libberberis_exec_region.so ] && [ \"$(stat -c %s /system/lib64/libndk_translation.so 2>/dev/null || echo 0)\" -ge 3500000 ] && echo OK",
         ],
         8,
     )
@@ -1170,7 +1246,7 @@ fn sync_berberis_translator_if_needed(adb_bin: &PathBuf, serial: &str) -> bool {
     let _ = adb::adb_shell_timeout(
         serial,
         &[
-            "rm -f /system/lib64/libberberis_exec_region.so 2>/dev/null || true; chmod 0644 /system/lib64/libb35.so /system/lib64/libndk_translation*.so /system/lib64/arm64/*.so 2>/dev/null || true; chmod 0755 /system/bin/ndk_translation_program_runner_binfmt_misc_arm64 2>/dev/null || true",
+            "chmod 0644 /system/lib64/libb35.so /system/lib64/libndk_translation*.so /system/lib64/libberberis_exec_region.so /system/lib64/arm64/*.so 2>/dev/null || true; chmod 0755 /system/bin/ndk_translation_program_runner_binfmt_misc_arm64 2>/dev/null || true",
         ],
         10,
     );
@@ -1525,10 +1601,22 @@ mod tests {
         assert!(s.contains("-ge 95"));
         assert!(s.contains("dumpsys battery set present 1"));
         assert!(s.contains("dumpsys battery set health 2"));
+        assert!(s.contains("grep -q \"level: 52\""));
 
         let s_low = build_battery_daemon_script(10);
         assert!(s_low.contains("LVL=15"));
         assert!(s_low.contains("CHG=1"));
+    }
+
+    #[test]
+    fn gralloc_gbm_patch_path_requires_staged_binary() {
+        let tmp = std::env::temp_dir().join(format!("ah_gralloc_test_{}", uuid::Uuid::new_v4()));
+        assert!(gralloc_gbm_patch_path(&tmp).is_none());
+        let hw = tmp.join("berberis").join("vendor").join("lib64").join("hw");
+        std::fs::create_dir_all(&hw).unwrap();
+        std::fs::write(hw.join("gralloc.gbm.so"), b"stub").unwrap();
+        assert_eq!(gralloc_gbm_patch_path(&tmp), Some(hw.join("gralloc.gbm.so")));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
