@@ -362,8 +362,49 @@ mod tests {
         assert!(args.iter().any(|a| a.contains("secret,id=ovlsec,file=\\\\.\\pipe\\ah-ovl-test")));
         assert!(args.iter().any(|a| a.contains("format=luks,key-secret=ovlsec,readonly=on")));
         assert!(args.iter().any(|a| a.contains("androidboot.hardware=redroid")));
+        assert!(args.iter().any(|a| a.contains("androidboot.redroid_gpu_mode=host androidboot.redroid_gpu_node=/dev/dri/renderD128 androidboot.use_redroid_c2=1")));
+        assert!(args.iter().any(|a| a == "virtio-gpu-gl-pci,xres=1220,yres=2712,max_hostmem=1073741824"));
+        assert!(args.iter().any(|a| a == "Haswell-noTSX,-tsc-deadline"));
+        assert!(args.iter().any(|a| a == "sdl,gl=on,window-close=off"));
         assert!(args.iter().any(|a| a.contains("vendor=SAMSUNG,product=KLUG8UHDB-B0E1")));
         assert!(args.iter().any(|a| a.contains("androidhub.boot_offset_sec=1555200")));
+
+        let fallback = qemu_runner::build_qemu_launch_args_with_gpu_mode(
+            &tmp,
+            &tmp.join("p1"),
+            6301,
+            30101,
+            "poco-f6",
+            "SER123",
+            "a6:e8:d2:7e:b0:f4",
+            1555200,
+            900000,
+            None,
+            None,
+            false,
+        );
+        assert!(fallback.iter().any(|a| a.contains("androidboot.redroid_gpu_mode=guest androidboot.use_redroid_c2=1")));
+        assert!(fallback.iter().any(|a| a == "virtio-gpu-pci,xres=1220,yres=2712"));
+        assert!(fallback.iter().any(|a| a == "none"));
+
+        // Verify post-boot redroid script includes Codec2 dma_heap permissions + online ext4 grow mount trick
+        let post_boot = phone_runtime::build_redroid_post_boot_cmd();
+        assert!(post_boot.contains("chmod 0666 /dev/dma_heap/system"));
+        assert!(post_boot.contains("mount -t ext4"));
+        assert!(post_boot.contains("/mnt/ah_grow"));
+        assert!(post_boot.contains("/system/bin/resize2fs"));
+        assert!(post_boot.contains("umount /mnt/ah_grow"));
+
+        // Verify Berberis 0.2.3 + isolated libb35.so pack detector
+        let fake_pack = std::env::temp_dir().join(format!("ah_berberis_test_{}", uuid::Uuid::new_v4()));
+        assert!(phone_runtime::berberis_pack_system_dir(&fake_pack).is_none());
+        let lib64 = fake_pack.join("berberis").join("system").join("lib64");
+        std::fs::create_dir_all(&lib64).unwrap();
+        std::fs::write(lib64.join("libndk_translation.so"), b"elf").unwrap();
+        assert!(phone_runtime::berberis_pack_system_dir(&fake_pack).is_none());
+        std::fs::write(lib64.join("libb35.so"), b"elf").unwrap();
+        assert!(phone_runtime::berberis_pack_system_dir(&fake_pack).is_some());
+        let _ = std::fs::remove_dir_all(&fake_pack);
     }
 
     #[test]

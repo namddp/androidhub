@@ -3,7 +3,6 @@ use rand::Rng;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VmEnvironmentStatus {
@@ -513,12 +512,14 @@ pub fn create_qcow2_disk(
     base_img: Option<&Path>,
 ) -> Result<(), String> {
     if disk_path.exists() {
+        let _ = ensure_qcow2_min_size(qemu_img, disk_path, 16);
         return Ok(());
     }
     if let Some(parent) = disk_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let mut cmd = Command::new(qemu_img);
+    let qemu_img_buf = qemu_img.to_path_buf();
+    let mut cmd = adb::hidden_command(&qemu_img_buf);
     if let Some(base) = base_img {
         cmd.args([
             "create",
@@ -529,6 +530,7 @@ pub fn create_qcow2_disk(
             "-b",
             &base.to_string_lossy(),
             &disk_path.to_string_lossy(),
+            "16G",
         ]);
     } else {
         cmd.args(["create", "-f", "qcow2", &disk_path.to_string_lossy(), "16G"]);
@@ -538,6 +540,61 @@ pub fn create_qcow2_disk(
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     Ok(())
+}
+
+/// Safely grows an existing sparse qcow2 disk to at least `min_gib` GiB (zero host bytes until written)
+/// so Play Store + TikTok split APKs and video cache never hit `INSTALL_FAILED_INSUFFICIENT_STORAGE`.
+pub fn ensure_qcow2_min_size(qemu_img: &Path, disk_path: &Path, min_gib: u64) -> Result<bool, String> {
+    if !disk_path.exists() || !qemu_img.exists() {
+        return Ok(false);
+    }
+    let qemu_img_buf = qemu_img.to_path_buf();
+    let info = adb::hidden_command(&qemu_img_buf)
+        .args(["info", "--output=json", &disk_path.to_string_lossy()])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !info.status.success() {
+        return Ok(false);
+    }
+    let val: serde_json::Value = serde_json::from_slice(&info.stdout).unwrap_or(serde_json::Value::Null);
+    let cur_bytes = val.get("virtual-size").and_then(|v| v.as_u64()).unwrap_or(0);
+    let min_bytes = min_gib.saturating_mul(1024 * 1024 * 1024);
+    if cur_bytes == 0 || cur_bytes >= min_bytes {
+        return Ok(false);
+    }
+    let out = adb::hidden_command(&qemu_img_buf)
+        .args(["resize", &disk_path.to_string_lossy(), &format!("{min_gib}G")])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(true)
+}
+
+/// Picks optimal VM memory (6144 MiB on hosts with >= 16 GiB RAM, else 4096 MiB)
+/// so heavy ARM64 video apps like TikTok (~2.5 GiB across processes) never trigger OOM/SIGBUS.
+#[cfg(windows)]
+pub fn recommended_vm_memory_mb() -> u32 {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut ms = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        if GlobalMemoryStatusEx(&mut ms).is_ok() {
+            let total_gib = ms.ullTotalPhys / (1024 * 1024 * 1024);
+            if total_gib >= 16 {
+                return 6144;
+            }
+        }
+    }
+    4096
+}
+
+#[cfg(not(windows))]
+pub fn recommended_vm_memory_mb() -> u32 {
+    4096
 }
 
 pub fn build_qemu_iso_launch_args(
@@ -644,6 +701,37 @@ pub fn build_qemu_launch_args_full(
     luks_overlay: Option<&Path>,
     luks_pipe: Option<&str>,
 ) -> Vec<String> {
+    build_qemu_launch_args_with_gpu_mode(
+        pack_dir,
+        phone_dir,
+        adb_port,
+        modem_port,
+        preset,
+        serial,
+        mac,
+        uptime_offset_secs,
+        mono_offset_secs,
+        luks_overlay,
+        luks_pipe,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_qemu_launch_args_with_gpu_mode(
+    pack_dir: &Path,
+    phone_dir: &Path,
+    adb_port: u16,
+    modem_port: u16,
+    preset: &str,
+    serial: &str,
+    mac: &str,
+    uptime_offset_secs: u64,
+    mono_offset_secs: u64,
+    luks_overlay: Option<&Path>,
+    luks_pipe: Option<&str>,
+    host_virgl_gpu: bool,
+) -> Vec<String> {
     let (w, h, dpi, mfg, model, family) = match preset {
         "poco-f6" => (1220, 2712, 480, "Xiaomi", "24069PC21G", "peridot"),
         "lab-d" => (1080, 2400, 420, "samsung", "SM-S918B", "GalaxyS23Ultra"),
@@ -658,19 +746,28 @@ pub fn build_qemu_launch_args_full(
     let boot_log = phone_dir.join("boot.log").to_string_lossy().to_string();
     let clamped_mono = mono_offset_secs.min(uptime_offset_secs);
     let qmp_port = default_qmp_port_for_adb(adb_port);
+    let vm_mem_mb = recommended_vm_memory_mb();
+    let gpu_cmdline = if host_virgl_gpu {
+        // Hardware VirGL 3D (Mesa over /dev/dri/renderD128) + 64-bit Codec2 (c2.android.avc/hevc/av1)
+        // fixes ANGLE/SwiftShader YUV AHardwareBuffer EGLImage crash (0x300c / AutoBackendTextureRelease)
+        // in video apps like TikTok and enables smooth 64-bit video encode/decode for scrcpy & apps.
+        "androidboot.redroid_gpu_mode=host androidboot.redroid_gpu_node=/dev/dri/renderD128 androidboot.use_redroid_c2=1"
+    } else {
+        "androidboot.redroid_gpu_mode=guest androidboot.use_redroid_c2=1"
+    };
 
     let mut args = vec![
         "-M".into(), "q35,i8042=off".into(),
         "-no-reboot".into(),
         "-accel".into(), "whpx".into(),
-        "-cpu".into(), "IvyBridge,-tsc-deadline".into(),
+        "-cpu".into(), "Haswell-noTSX,-tsc-deadline".into(),
         "-smp".into(), "4".into(),
-        "-m".into(), "4096".into(),
+        "-m".into(), vm_mem_mb.to_string(),
         "-kernel".into(), kernel,
         "-initrd".into(), initrd,
         "-append".into(),
         format!(
-            "console=ttyS0 androidboot.hardware=redroid androidboot.use_memfd=1 androidboot.serialno={serial} androidboot.redroid_gpu_mode=guest androidboot.redroid_width={w} androidboot.redroid_height={h} androidboot.redroid_dpi={dpi} androidboot.redroid_fps=60 androidboot.redroid_net_ndns=1 androidboot.use_redroid_omx=0 androidboot.veritymode=disabled androidhub.boot_offset_sec={uptime_offset_secs} androidhub.mono_offset_sec={clamped_mono} androidhub.mask_x86=1"
+            "console=ttyS0 androidboot.hardware=redroid androidboot.use_memfd=1 androidboot.serialno={serial} {gpu_cmdline} androidboot.redroid_width={w} androidboot.redroid_height={h} androidboot.redroid_dpi={dpi} androidboot.redroid_fps=60 androidboot.redroid_net_ndns=1 androidboot.use_redroid_omx=0 androidboot.veritymode=disabled androidhub.boot_offset_sec={uptime_offset_secs} androidhub.mono_offset_sec={clamped_mono} androidhub.mask_x86=1"
         ),
         "-device".into(), "virtio-scsi-pci,id=scsi0".into(),
         "-drive".into(), format!("file={rootfs},if=none,id=sys0,format=raw,readonly=on"),
@@ -688,17 +785,30 @@ pub fn build_qemu_launch_args_full(
         ));
     }
 
+    let (gpu_dev, display_arg) = if host_virgl_gpu {
+        (
+            format!("virtio-gpu-gl-pci,xres={w},yres={h},max_hostmem=1073741824"),
+            "sdl,gl=on,window-close=off".to_string(),
+        )
+    } else {
+        (
+            format!("virtio-gpu-pci,xres={w},yres={h}"),
+            "none".to_string(),
+        )
+    };
+
     args.extend([
         "-netdev".into(), format!("user,id=n0,net=10.0.2.0/24,dhcpstart=10.0.2.15,hostfwd=tcp:127.0.0.1:{adb_port}-10.0.2.15:5555"),
         "-device".into(), format!("virtio-net-pci,netdev=n0,mac={mac}"),
         "-vga".into(), "none".into(),
-        "-device".into(), format!("virtio-gpu-pci,xres={w},yres={h}"),
+        "-device".into(), gpu_dev,
         "-device".into(), "virtio-tablet-pci,id=ah_tablet".into(),
         "-device".into(), "virtio-multitouch-pci,id=ah_mt".into(),
         "-device".into(), "virtio-keyboard-pci".into(),
         "-device".into(), "virtio-rng-pci".into(),
         "-qmp".into(), format!("tcp:127.0.0.1:{qmp_port},server=on,wait=off"),
-        "-display".into(), "none".into(),
+        "-display".into(), display_arg,
+        "-name".into(), format!("ah-gpu-{adb_port}"),
         "-serial".into(), format!("file:{boot_log}"),
         "-smbios".into(), format!("type=0,vendor={mfg},version=1.0"),
         "-smbios".into(), format!("type=1,manufacturer={mfg},product={model},version=1.0,family={family}"),
@@ -708,3 +818,54 @@ pub fn build_qemu_launch_args_full(
     ]);
     args
 }
+
+/// Hides the background SDL OpenGL helper window created by QEMU `-display sdl,gl=on`
+/// while preserving its WGL context so VirGL 3D renders silently for scrcpy without cluttering the desktop.
+#[cfg(windows)]
+pub fn hide_qemu_helper_window_async(pid: u32) {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, ShowWindow, SW_HIDE,
+    };
+
+    struct HideCtx {
+        target_pid: u32,
+        hid_any: bool,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut HideCtx);
+        let mut wpid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut wpid));
+        if wpid == ctx.target_pid && IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            ctx.hid_any = true;
+        }
+        BOOL(1)
+    }
+
+    std::thread::spawn(move || {
+        let mut hidden_seen = false;
+        for _ in 0..60 {
+            let mut ctx = HideCtx {
+                target_pid: pid,
+                hid_any: false,
+            };
+            unsafe {
+                let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut HideCtx as isize));
+            }
+            if ctx.hid_any {
+                hidden_seen = true;
+            } else if hidden_seen {
+                // Keep monitoring briefly in case SDL recreates window on first GL scanout
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                continue;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    });
+}
+
+#[cfg(not(windows))]
+pub fn hide_qemu_helper_window_async(_pid: u32) {}

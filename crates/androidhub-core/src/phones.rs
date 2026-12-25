@@ -919,35 +919,59 @@ pub fn start_phone_process_with_proxy(
                     let conn = db.lock().unwrap();
                     qemu_runner::get_or_create_luks_passphrase(&conn).ok()
                 };
-                pass.and_then(|p| qemu_runner::spawn_luks_secret_pipe_with_retries(&p, 2, 25).ok())
+                pass.and_then(|p| qemu_runner::spawn_luks_secret_pipe_with_retries(&p, 3, 25).ok())
             } else {
                 None
             };
             let up = resolve_phone_uptime_profile(data_root, phone);
-            let args = qemu_runner::build_qemu_launch_args_full(
-                &pack_dir,
-                &phone_dir,
-                adb_port,
-                modem_port,
-                &phone.preset,
-                dev_serial,
-                dev_mac,
-                up.boot_offset_sec,
-                up.mono_offset_sec,
-                if luks_pipe.is_some() { Some(luks_path.as_path()) } else { None },
-                luks_pipe.as_deref(),
-            );
-            let mut child = adb::hidden_command(&PathBuf::from(&status.qemu_path))
-                .args(&args)
-                .spawn()
-                .map_err(|e| format!("Không chạy được QEMU: {e}"))?;
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            if let Ok(Some(exit_st)) = child.try_wait() {
-                return Err(format!(
-                    "QEMU thoát ngay khi khởi động ({exit_st}). Kiểm tra xem ổ data.qcow2 có đang bị máy khác khóa không."
-                ));
+            let spawn_qemu_with_gpu = |host_virgl_gpu: bool| -> Result<std::process::Child, String> {
+                let args = qemu_runner::build_qemu_launch_args_with_gpu_mode(
+                    &pack_dir,
+                    &phone_dir,
+                    adb_port,
+                    modem_port,
+                    &phone.preset,
+                    dev_serial,
+                    dev_mac,
+                    up.boot_offset_sec,
+                    up.mono_offset_sec,
+                    if luks_pipe.is_some() { Some(luks_path.as_path()) } else { None },
+                    luks_pipe.as_deref(),
+                    host_virgl_gpu,
+                );
+                let qemu_bin = PathBuf::from(&status.qemu_path);
+                let mut cmd = adb::hidden_command(&qemu_bin);
+                if let Some(qdir) = qemu_bin.parent() {
+                    cmd.current_dir(qdir);
+                }
+                if host_virgl_gpu {
+                    cmd.env("SDL_VIDEO_WINDOW_POS", "-32000,-32000")
+                        .env("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0");
+                }
+                cmd.args(&args)
+                    .spawn()
+                    .map_err(|e| format!("Không chạy được QEMU: {e}"))
+            };
+
+            let mut child = spawn_qemu_with_gpu(true)?;
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            let mut used_virgl = true;
+            if let Ok(Some(_)) = child.try_wait() {
+                // Automatic safe fallback to guest GPU mode on hosts without OpenGL/VirGL drivers
+                used_virgl = false;
+                child = spawn_qemu_with_gpu(false)?;
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                if let Ok(Some(exit_st)) = child.try_wait() {
+                    return Err(format!(
+                        "QEMU thoát ngay khi khởi động ({exit_st}). Kiểm tra xem ổ data.qcow2 có đang bị máy khác khóa không."
+                    ));
+                }
             }
-            running_map.lock().unwrap().insert(phone.id.clone(), child.id());
+            let qpid = child.id();
+            if used_virgl {
+                qemu_runner::hide_qemu_helper_window_async(qpid);
+            }
+            running_map.lock().unwrap().insert(phone.id.clone(), qpid);
         } else if status.iso_ready {
             if !status.qemu_img_path.is_empty() {
                 qemu_runner::create_qcow2_disk(Path::new(&status.qemu_img_path), &overlay, None)?;

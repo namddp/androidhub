@@ -769,6 +769,11 @@ fn apply_identity_with_resetprop(
         lines.push("$RP ro.enable.native.bridge.exec '0'".to_string());
     } else {
         lines.push("$RP ro.enable.native.bridge.exec '1'".to_string());
+        if is_redroid && sync_berberis_translator_if_needed(&adb_bin, serial) {
+            lines.push("$RP ro.berberis.version '0.2.3'".to_string());
+            lines.push("$RP ro.ndk_translation.version '0.2.3'".to_string());
+            lines.push("$RP ro.berberis.flags 'accurate-sigsegv'".to_string());
+        }
     }
 
     // On qemu-redroid, our custom Linux 6.6.63 kernel natively shifts CLOCK_BOOTTIME, CLOCK_MONOTONIC,
@@ -1099,6 +1104,103 @@ EOF_HAPD\n\
     )
 }
 
+/// Locates the staged Berberis 0.2.3 + isolated `libb35.so` runtime pack under `<vm-pack>/berberis/system`.
+pub fn berberis_pack_system_dir(vm_pack_dir: &Path) -> Option<PathBuf> {
+    let sys_dir = vm_pack_dir.join("berberis").join("system");
+    let lib64 = sys_dir.join("lib64");
+    if lib64.join("libndk_translation.so").exists() && lib64.join("libb35.so").exists() {
+        Some(sys_dir)
+    } else {
+        None
+    }
+}
+
+/// Idempotently upgrades Redroid's Jan-2023 `libndk_translation.so` (2.46 MB, prone to
+/// `TranslationCache` SIGSEGV under heavy ARM64 apps like TikTok) to Berberis 0.2.3 (3.61 MB)
+/// paired with its isolated `libb35.so` C++ runtime so Android 14's `/system/lib64/libc++.so`
+/// remains completely untouched.
+#[allow(clippy::ptr_arg)]
+fn sync_berberis_translator_if_needed(adb_bin: &PathBuf, serial: &str) -> bool {
+    let check = adb::adb_shell_timeout(
+        serial,
+        &[
+            "[ -f /system/lib64/libb35.so ] && [ \"$(stat -c %s /system/lib64/libndk_translation.so 2>/dev/null || echo 0)\" -ge 3500000 ] && echo OK",
+        ],
+        8,
+    )
+    .unwrap_or_default();
+    if check.trim() == "OK" {
+        return true;
+    }
+
+    let pack_dir = PathBuf::from(crate::qemu_runner::inspect_vm_environment().vm_pack_dir);
+    let Some(sys_dir) = berberis_pack_system_dir(&pack_dir) else {
+        return false;
+    };
+
+    let mut push_lib64 = adb::hidden_command(adb_bin);
+    push_lib64.args([
+        "-s",
+        serial,
+        "push",
+        &sys_dir.join("lib64").join(".").to_string_lossy(),
+        "/system/lib64/",
+    ]);
+    if adb::run_command_with_timeout(&mut push_lib64, 60).is_err() {
+        return false;
+    }
+
+    let binfmt = sys_dir
+        .join("bin")
+        .join("ndk_translation_program_runner_binfmt_misc_arm64");
+    if binfmt.exists() {
+        let mut push_bin = adb::hidden_command(adb_bin);
+        push_bin.args([
+            "-s",
+            serial,
+            "push",
+            &binfmt.to_string_lossy(),
+            "/system/bin/ndk_translation_program_runner_binfmt_misc_arm64",
+        ]);
+        let _ = adb::run_command_with_timeout(&mut push_bin, 15);
+    }
+
+    let _ = adb::adb_shell_timeout(
+        serial,
+        &[
+            "chmod 0644 /system/lib64/libb35.so /system/lib64/libndk_translation*.so /system/lib64/libberberis_exec_region.so /system/lib64/arm64/*.so 2>/dev/null || true; chmod 0755 /system/bin/ndk_translation_program_runner_binfmt_misc_arm64 2>/dev/null || true",
+        ],
+        10,
+    );
+    true
+}
+
+/// Builds the post-boot shell command for `qemu-redroid` guests:
+/// 1. Grants world rw on `/dev/dma_heap/system` so 64-bit Codec2 video decoders work for all apps.
+/// 2. Online-grows `/dev/vda` ext4 via a temporary mount point (needed because initrd hides `/mnt/upper` on `switch_root`).
+/// 3. Binds the virtual Cuttlefish AIDL RIL modem and restarts `vendor.ril-daemon`.
+pub fn build_redroid_post_boot_cmd() -> &'static str {
+    "chmod 0666 /dev/dma_heap/system 2>/dev/null || true; \
+     if [ -x /system/bin/resize2fs ]; then \
+       for dev in /dev/vda /dev/block/vda; do \
+         if [ -b \"$dev\" ]; then \
+           mkdir -p /mnt/ah_grow 2>/dev/null || true; \
+           if mount -t ext4 \"$dev\" /mnt/ah_grow 2>/dev/null; then \
+             /system/bin/resize2fs \"$dev\" >/dev/null 2>&1 || true; \
+             umount /mnt/ah_grow 2>/dev/null || true; \
+           else \
+             /system/bin/resize2fs \"$dev\" >/dev/null 2>&1 || true; \
+           fi; \
+           rmdir /mnt/ah_grow 2>/dev/null || true; \
+           break; \
+         fi; \
+       done; \
+     fi; \
+     [ -x /vendor/bin/ah_setup_modem.sh ] && /vendor/bin/ah_setup_modem.sh; \
+     setprop vendor.qemu.vport.modem /dev/ah_modem; \
+     setprop ctl.restart vendor.ril-daemon"
+}
+
 fn push_and_run_script(data_root: &Path, phone_id: &str, serial: &str, name: &str, content: &str, timeout_secs: u64) {
     let Ok(adb_bin) = adb::find_adb() else {
         return;
@@ -1264,15 +1366,10 @@ pub fn spawn_boot_provisioner(
             let batt_script = build_battery_daemon_script(init_batt);
             push_and_run_script(&dr2, &p2.id, &s3, "ah_battery_sim.sh", &batt_script, 12);
 
-            // On qemu-redroid, bind vendor.qemu.vport.modem=/dev/ah_modem for Cuttlefish AIDL RIL and start virtual Wi-Fi AP
+            // On qemu-redroid, grow ext4 online if qcow2 was expanded to 16G, ensure /dev/dma_heap/system
+            // permissions for 64-bit Codec2, bind Cuttlefish AIDL RIL modem, and start virtual Wi-Fi AP.
             if p2.runtime == "qemu-redroid" {
-                let _ = adb::adb_shell_timeout(
-                    &s3,
-                    &[
-                        "[ -x /vendor/bin/ah_setup_modem.sh ] && /vendor/bin/ah_setup_modem.sh; setprop vendor.qemu.vport.modem /dev/ah_modem; setprop ctl.restart vendor.ril-daemon",
-                    ],
-                    8,
-                );
+                let _ = adb::adb_shell_timeout(&s3, &[build_redroid_post_boot_cmd()], 20);
                 let wifi_script = build_redroid_wifi_script(&p2);
                 push_and_run_script(&dr2, &p2.id, &s3, "ah_wifi_setup.sh", &wifi_script, 15);
             } else if s3.starts_with("emulator-") {
