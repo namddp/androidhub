@@ -772,7 +772,7 @@ fn apply_identity_with_resetprop(
         if is_redroid && sync_berberis_translator_if_needed(&adb_bin, serial) {
             lines.push("$RP ro.berberis.version '0.2.3'".to_string());
             lines.push("$RP ro.ndk_translation.version '0.2.3'".to_string());
-            lines.push("$RP ro.berberis.flags 'accurate-sigsegv'".to_string());
+            lines.push("$RP --delete ro.berberis.flags 2>/dev/null || true".to_string());
         }
     }
 
@@ -1121,10 +1121,12 @@ pub fn berberis_pack_system_dir(vm_pack_dir: &Path) -> Option<PathBuf> {
 /// remains completely untouched.
 #[allow(clippy::ptr_arg)]
 fn sync_berberis_translator_if_needed(adb_bin: &PathBuf, serial: &str) -> bool {
+    // Always remove libberberis_exec_region.so so Berberis 0.2.3 uses ExecRegionAnonymousFactory
+    // (avoids Android 14 linker64 fdsan abort during fork -> ResetAllExecRegions).
     let check = adb::adb_shell_timeout(
         serial,
         &[
-            "[ -f /system/lib64/libb35.so ] && [ \"$(stat -c %s /system/lib64/libndk_translation.so 2>/dev/null || echo 0)\" -ge 3500000 ] && echo OK",
+            "rm -f /system/lib64/libberberis_exec_region.so 2>/dev/null || true; [ -f /system/lib64/libb35.so ] && [ \"$(stat -c %s /system/lib64/libndk_translation.so 2>/dev/null || echo 0)\" -ge 3500000 ] && echo OK",
         ],
         8,
     )
@@ -1168,7 +1170,7 @@ fn sync_berberis_translator_if_needed(adb_bin: &PathBuf, serial: &str) -> bool {
     let _ = adb::adb_shell_timeout(
         serial,
         &[
-            "chmod 0644 /system/lib64/libb35.so /system/lib64/libndk_translation*.so /system/lib64/libberberis_exec_region.so /system/lib64/arm64/*.so 2>/dev/null || true; chmod 0755 /system/bin/ndk_translation_program_runner_binfmt_misc_arm64 2>/dev/null || true",
+            "rm -f /system/lib64/libberberis_exec_region.so 2>/dev/null || true; chmod 0644 /system/lib64/libb35.so /system/lib64/libndk_translation*.so /system/lib64/arm64/*.so 2>/dev/null || true; chmod 0755 /system/bin/ndk_translation_program_runner_binfmt_misc_arm64 2>/dev/null || true",
         ],
         10,
     );
