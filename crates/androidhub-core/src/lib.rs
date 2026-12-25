@@ -26,6 +26,7 @@ pub struct AppState {
     pub api_port: Arc<Mutex<u16>>,
     pub operations: Arc<RwLock<HashMap<String, OperationStatus>>>,
     pub running_phones: Arc<Mutex<HashMap<String, u32>>>,
+    pub running_qmp: Arc<Mutex<HashMap<String, u16>>>,
     pub running_profiles: Arc<Mutex<HashMap<String, u32>>>,
     pub running_profile_cdp: Arc<Mutex<HashMap<String, u16>>>,
     pub running_proxies: Arc<Mutex<HashMap<String, u32>>>,
@@ -99,6 +100,7 @@ impl AppState {
             api_port: Arc::new(Mutex::new(51790)),
             operations: Arc::new(RwLock::new(HashMap::new())),
             running_phones: Arc::new(Mutex::new(HashMap::new())),
+            running_qmp: Arc::new(Mutex::new(HashMap::new())),
             running_profiles: Arc::new(Mutex::new(HashMap::new())),
             running_profile_cdp: Arc::new(Mutex::new(HashMap::new())),
             running_proxies: Arc::new(Mutex::new(HashMap::new())),
@@ -152,6 +154,10 @@ pub fn default_data_root() -> PathBuf {
         if !env_root.trim().is_empty() {
             return PathBuf::from(env_root);
         }
+    }
+    let l_root = PathBuf::from(r"L:\AndroidHubData\app-data");
+    if PathBuf::from(r"L:\").exists() {
+        return l_root;
     }
     if let Some(base) = directories::BaseDirs::new() {
         return base.data_local_dir().join("AndroidHub");
@@ -503,6 +509,76 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("p1"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_dpapi_encrypt_decrypt_roundtrip() {
+        let secret = "ah_super_secret_proxy_pass_2026!@#";
+        let enc = credentials::dpapi_encrypt_string(secret).expect("dpapi encrypt");
+        #[cfg(windows)]
+        {
+            assert!(enc.starts_with("dpapi:"));
+            assert_ne!(enc, secret);
+            assert!(!enc.contains(secret));
+        }
+        let dec = credentials::dpapi_decrypt_string(&enc).expect("dpapi decrypt");
+        assert_eq!(dec, secret);
+        // Legacy plaintext fallback still readable
+        assert_eq!(credentials::dpapi_decrypt_string("legacy_plain").unwrap(), "legacy_plain");
+    }
+
+    #[test]
+    fn test_qmp_host_touch_args_and_command_format() {
+        let tmp = PathBuf::from(r"L:\AndroidHubData\vm-pack");
+        let args = qemu_runner::build_qemu_launch_args(
+            &tmp,
+            &tmp.join("p_qmp"),
+            6301,
+            30101,
+            "poco-f6",
+            "SERQMP1",
+            "a6:e8:d2:7e:b0:f5",
+        );
+        assert!(args.iter().any(|a| a == "virtio-tablet-pci,id=ah_tablet"));
+        assert!(args.iter().any(|a| a == "tcp:127.0.0.1:44001,server=on,wait=off"));
+        assert_eq!(qemu_runner::default_qmp_port_for_adb(6300), 44000);
+        assert_eq!(qemu_runner::default_qmp_port_for_adb(6305), 44005);
+
+        assert_eq!(human_touch::map_to_qmp_abs(610.0, 1220), 16384);
+        let cmd = human_touch::build_qmp_input_command(None, 16384, 16384, Some(true));
+        assert_eq!(cmd["execute"], "input-send-event");
+        assert!(cmd["arguments"].get("device").is_none());
+        assert_eq!(cmd["arguments"]["events"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn test_browser_fingerprint_stealth_and_extensions() {
+        let tmp = std::env::temp_dir().join(format!("ah_fp_test_{}", uuid::Uuid::new_v4()));
+        let fp1 = profiles::load_or_create_fingerprint(&tmp, "prof1");
+        let fp2 = profiles::load_or_create_fingerprint(&tmp, "prof1");
+        assert_eq!(fp1.seed, fp2.seed);
+        assert_eq!(fp1.user_agent, fp2.user_agent);
+        assert_eq!(fp1.hardware_concurrency, fp2.hardware_concurrency);
+
+        let js = profiles::build_browser_stealth_js(&fp1);
+        assert!(js.contains("hardwareConcurrency"));
+        assert!(js.contains("deviceMemory"));
+        assert!(js.contains("WebGL2RenderingContext"));
+        assert!(js.contains("getImageData"));
+        assert!(js.contains("getChannelData"));
+        assert!(js.contains("measureText"));
+
+        let ext_dir = tmp.join("extensions").join("sample_ext");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(ext_dir.join("manifest.json"), "{}").unwrap();
+        assert_eq!(profiles::collect_extension_dirs(&tmp, "prof1").len(), 1);
+
+        let font_dir = tmp.join("fonts");
+        std::fs::create_dir_all(&font_dir).unwrap();
+        std::fs::write(font_dir.join("CustomNoto.ttf"), b"stub").unwrap();
+        assert_eq!(profiles::collect_custom_fonts(&tmp), vec!["CustomNoto"]);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

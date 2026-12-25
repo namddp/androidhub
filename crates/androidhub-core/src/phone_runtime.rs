@@ -138,18 +138,7 @@ pub fn start_singbox_for_phone(
             .into_iter()
             .find(|px| px.host == parsed.host && px.port == parsed.port)
             .map(|px| {
-                let pw: String = crate::credentials::read_proxy_secret(&px.id)
-                    .ok()
-                    .flatten()
-                    .or_else(|| {
-                        conn.query_row(
-                            "SELECT value FROM proxy_secrets WHERE account = ?1",
-                            [&px.id],
-                            |r| r.get(0),
-                        )
-                        .ok()
-                    })
-                    .unwrap_or_default();
+                let pw = crate::credentials::read_proxy_secret_resolved(&conn, &px.id);
                 (px.username, pw)
             })
             .unwrap_or_default()
@@ -890,28 +879,58 @@ fn reapply_post_zygote_sim_props(data_root: &Path, serial: &str, phone: &phones:
     let mcc = sim.get("mcc").and_then(|v| v.as_str()).unwrap_or(def_mcc);
     let mnc = sim.get("mnc").and_then(|v| v.as_str()).unwrap_or(def_mnc);
     let iso = phone.country.to_lowercase();
+    let p = get_preset_props(&phone.preset);
     let up = phones::resolve_phone_uptime_profile(data_root, phone);
     let boot_epoch_ms = up.boot_epoch_sec.saturating_mul(1000);
+    let avd_stabilizer = if phone.runtime == "avd" {
+        format!(
+            "nohup sh -c 'RP=/data/local/tmp/resetprop; for i in 1 2 3 4 5 6; do sleep 4; \
+             $RP -n gsm.sim.state READY; \
+             $RP -n gsm.sim.operator.alpha \"{sim_op}\"; $RP -n gsm.operator.alpha \"{sim_op}\"; \
+             $RP -n gsm.sim.operator.numeric \"{mcc}{mnc}\"; $RP -n gsm.operator.numeric \"{mcc}{mnc}\"; \
+             $RP -n gsm.sim.operator.iso-country \"{iso}\"; $RP -n gsm.operator.iso-country \"{iso}\"; \
+             $RP -n persist.radio.nitz_lons_0 \"{sim_op}\"; $RP -n persist.radio.nitz_plmn_0 \"{mcc}{mnc}\"; \
+             settings put global device_name \"{}\"; settings put secure bluetooth_name \"{}\"; \
+             done' >/dev/null 2>&1 &\n",
+            p.display_name, p.display_name
+        )
+    } else {
+        String::new()
+    };
     let script = format!(
         "#!/system/bin/sh\n\
          RP=/data/local/tmp/resetprop\n\
-         $RP gsm.sim.state 'READY'\n\
-         $RP gsm.sim.operator.alpha '{sim_op}'\n\
-         $RP gsm.operator.alpha '{sim_op}'\n\
-         $RP gsm.sim.operator.numeric '{mcc}{mnc}'\n\
-         $RP gsm.operator.numeric '{mcc}{mnc}'\n\
-         $RP gsm.sim.operator.iso-country '{iso}'\n\
-         $RP gsm.operator.iso-country '{iso}'\n\
+         $RP -n gsm.sim.state 'READY'\n\
+         $RP -n gsm.sim.operator.alpha '{sim_op}'\n\
+         $RP -n gsm.operator.alpha '{sim_op}'\n\
+         $RP -n gsm.sim.operator.numeric '{mcc}{mnc}'\n\
+         $RP -n gsm.operator.numeric '{mcc}{mnc}'\n\
+         $RP -n gsm.sim.operator.iso-country '{iso}'\n\
+         $RP -n gsm.operator.iso-country '{iso}'\n\
+         $RP -n persist.radio.nitz_lons_0 '{sim_op}'\n\
+         $RP -n persist.radio.nitz_plmn_0 '{mcc}{mnc}'\n\
+         $RP ro.product.marketname '{}'\n\
+         $RP ro.product.system.marketname '{}'\n\
+         $RP ro.product.vendor.marketname '{}'\n\
+         settings put global device_name '{}' 2>/dev/null || true\n\
+         settings put secure bluetooth_name '{}' 2>/dev/null || true\n\
          $RP ro.runtime.firstboot '{boot_epoch_ms}'\n\
-         $RP persist.sys.boot.reason.history 'reboot,ota,{}'\n\
+         $RP -n persist.sys.boot.reason.history 'reboot,ota,{}'\n\
          settings put global boot_count '{}' 2>/dev/null || true\n\
          $RP ro.kernel.qemu '0'\n\
          $RP ro.boot.qemu '0'\n\
          $RP ro.kernel.android.qemud '0'\n\
          $RP --delete ro.boot.qemu.avd_name 2>/dev/null || true\n\
          $RP --delete ro.boot.qemu.gltransport.name 2>/dev/null || true\n\
-         $RP --delete init.svc.goldfish-logcat 2>/dev/null || true\n",
-        up.boot_epoch_sec, up.boot_count
+         $RP --delete init.svc.goldfish-logcat 2>/dev/null || true\n\
+         {avd_stabilizer}",
+        p.display_name,
+        p.display_name,
+        p.display_name,
+        p.display_name,
+        p.display_name,
+        up.boot_epoch_sec,
+        up.boot_count
     );
     let local_sim = data_root.join("phones").join(&phone.id).join("apply_sim.sh");
     if let Some(parent) = local_sim.parent() {

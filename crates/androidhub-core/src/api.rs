@@ -3,11 +3,14 @@ use crate::{
     proxies, qemu_runner, window_sync, AppState, OperationStatus,
 };
 use axum::{
-    extract::{Path, Query, State},
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Path, Query, State,
+    },
     http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use serde::Deserialize;
@@ -15,8 +18,8 @@ use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-pub async fn serve_local_api(state: AppState, preferred_port: u16) {
-    let app = Router::new()
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
         .route("/mcp", post(mcp_jsonrpc_api).get(mcp_sse_api).delete(mcp_delete_api))
         .route("/v1/status", get(get_status))
         .route("/v1/logs", get(list_logs_api))
@@ -24,10 +27,12 @@ pub async fn serve_local_api(state: AppState, preferred_port: u16) {
         .route("/v1/messages", post(ai_messages_api))
         .route("/v1/adb/devices", get(list_adb_devices_api))
         .route("/v1/sim-carriers", get(list_sim_carriers_api))
-        .route("/v1/profiles", get(list_profiles_api))
+        .route("/v1/profiles", get(list_profiles_api).post(create_profile_api))
+        .route("/v1/profiles/{id}", delete(delete_profile_api))
         .route("/v1/profiles/{id}/start", post(start_profile_api))
         .route("/v1/profiles/{id}/stop", post(stop_profile_api))
         .route("/v1/profiles/{id}/automation", get(profile_automation_api))
+        .route("/v1/profiles/{id}/human-ws", get(profile_human_ws_api))
         .route("/v1/profiles/{id}/cookies", get(profile_get_cookies_api))
         .route("/v1/profiles/{id}/browser/navigate", post(profile_browser_navigate_api))
         .route("/v1/profiles/{id}/browser/evaluate", post(profile_browser_evaluate_api))
@@ -43,7 +48,8 @@ pub async fn serve_local_api(state: AppState, preferred_port: u16) {
         .route("/v1/proxies", get(list_proxies_api))
         .route("/v1/proxies/check", post(check_proxy_api))
         .route("/v1/phone-presets", get(list_phone_presets_api))
-        .route("/v1/phones", get(list_phones_api))
+        .route("/v1/phones", get(list_phones_api).post(create_phone_api))
+        .route("/v1/phones/{id}", delete(delete_phone_api))
         .route("/v1/phones/{id}/start", post(start_phone_api))
         .route("/v1/phones/{id}/stop", post(stop_phone_api))
         .route("/v1/phones/{id}/proxy", post(set_phone_proxy_api))
@@ -78,11 +84,16 @@ pub async fn serve_local_api(state: AppState, preferred_port: u16) {
         .route("/v1/sync/arrange", post(sync_arrange_api))
         .route("/v1/phone-apps", get(list_phone_apps_api))
         .route("/v1/vm/status", get(vm_status_api))
+        .route("/v1/vm/reconcile", post(vm_reconcile_api))
         .route("/v1/vm/luks", get(vm_luks_status_api))
         .route("/v1/vm/luks/create", post(vm_luks_create_api))
         .route("/v1/vm/luks/verify-pipe", post(vm_luks_verify_pipe_api))
         .layer(middleware::from_fn_with_state(state.clone(), auth_guard))
-        .with_state(state.clone());
+        .with_state(state)
+}
+
+pub async fn serve_local_api(state: AppState, preferred_port: u16) {
+    let app = build_router(state.clone());
 
     for port in preferred_port..=(preferred_port + 15) {
         let addr = format!("127.0.0.1:{port}");
@@ -691,14 +702,7 @@ async fn check_proxy_api(
             else {
                 return (StatusCode::NOT_FOUND, Json(json!({ "error": "proxy_not_found" })));
             };
-            let pw = credentials::read_proxy_secret(&id)
-                .ok()
-                .flatten()
-                .or_else(|| {
-                    conn.query_row("SELECT value FROM proxy_secrets WHERE account = ?1", [&id], |r| r.get(0))
-                        .ok()
-                })
-                .unwrap_or_default();
+            let pw = credentials::read_proxy_secret_resolved(&conn, &id);
             (px, pw)
         };
         let id_c = id.clone();
@@ -974,14 +978,7 @@ async fn follow_network_api(
                 .into_iter()
                 .find(|px| phone.proxy.contains(&format!("{}:{}", px.host, px.port)))
                 .ok_or_else(|| "phone_has_no_matching_proxy".to_string())?;
-            let pw = credentials::read_proxy_secret(&px.id)
-                .ok()
-                .flatten()
-                .or_else(|| {
-                    conn.query_row("SELECT value FROM proxy_secrets WHERE account = ?1", [&px.id], |r| r.get(0))
-                        .ok()
-                })
-                .unwrap_or_default();
+            let pw = credentials::read_proxy_secret_resolved(&conn, &px.id);
             (phone, px, pw)
         };
         let check = if matched_px.country.is_empty() {
@@ -1314,13 +1311,29 @@ async fn touch_caps_api(
     }
 }
 
+fn find_phone_touch_target_lockfree(state: &AppState, id: &str) -> Result<String, String> {
+    let (runtime, stored_serial) = {
+        let conn = state.db.lock().unwrap();
+        let phone = phones::list_phones(&conn)?
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| "phone_not_found".to_string())?;
+        (phone.runtime, phone.adb_serial)
+    };
+    // For qemu-redroid, host-side QMP touch works directly from `127.0.0.1:63xx` with zero ADB dependency
+    if runtime == "qemu-redroid" && stored_serial.contains(':') {
+        return Ok(stored_serial);
+    }
+    adb::resolve_online_serial(&runtime, &stored_serial)
+}
+
 async fn human_tap_api(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<TapReq>,
 ) -> impl IntoResponse {
     let res = tokio::task::spawn_blocking(move || {
-        let s = find_phone_serial_lockfree(&state, &id)?;
+        let s = find_phone_touch_target_lockfree(&state, &id)?;
         human_touch::human_tap(&s, &state.data_root, req.x, req.y)
     })
     .await
@@ -1338,7 +1351,7 @@ async fn human_swipe_api(
 ) -> impl IntoResponse {
     let dur = req.duration_ms.unwrap_or(340);
     let res = tokio::task::spawn_blocking(move || {
-        let s = find_phone_serial_lockfree(&state, &id)?;
+        let s = find_phone_touch_target_lockfree(&state, &id)?;
         human_touch::human_swipe(&s, &state.data_root, req.x1, req.y1, req.x2, req.y2, dur)
     })
     .await
@@ -1363,7 +1376,7 @@ async fn human_long_press_api(
 ) -> impl IntoResponse {
     let hold = req.hold_ms.unwrap_or(750);
     let res = tokio::task::spawn_blocking(move || {
-        let s = find_phone_serial_lockfree(&state, &id)?;
+        let s = find_phone_touch_target_lockfree(&state, &id)?;
         human_touch::human_long_press(&s, &state.data_root, req.x, req.y, hold)
     })
     .await
@@ -1602,14 +1615,220 @@ async fn stealth_profile_api(
     let Some(port) = port_opt else {
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "Hồ sơ trình duyệt chưa mở." })));
     };
+    let dr = state.data_root.clone();
+    let pid = id.clone();
     let res = tokio::task::spawn_blocking(move || {
-        profiles::apply_cdp_stealth(port, req.timezone.as_deref(), req.locale.as_deref())
+        let fp = profiles::load_or_create_fingerprint(&dr, &pid);
+        profiles::apply_cdp_stealth_with_fp(port, &fp, req.timezone.as_deref(), req.locale.as_deref())
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
     match res {
         Ok(v) => (StatusCode::OK, Json(json!({ "ok": true, "result": v }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateProfileReq {
+    name: String,
+    folder: Option<String>,
+    proxy: Option<String>,
+}
+
+async fn create_profile_api(
+    State(state): State<AppState>,
+    Json(req): Json<CreateProfileReq>,
+) -> impl IntoResponse {
+    let conn = state.db.lock().unwrap();
+    match profiles::create_profile(
+        &conn,
+        req.name.trim(),
+        req.folder.as_deref().unwrap_or(""),
+        req.proxy.as_deref().unwrap_or(""),
+    ) {
+        Ok(prof) => {
+            db::log_event(&conn, "INFO", "profile", &format!("API created profile '{}'", prof.name));
+            (StatusCode::CREATED, Json(json!(prof)))
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+async fn delete_profile_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    let conn = state.db.lock().unwrap();
+    let mut running = state.running_profiles.lock().unwrap();
+    let mut cdp = state.running_profile_cdp.lock().unwrap();
+    let _ = profiles::stop_profile_process(&id, &conn, &mut running, &mut cdp);
+    match profiles::delete_profile(&conn, &id) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "deleted": id }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreatePhoneReq {
+    name: String,
+    preset: Option<String>,
+    runtime: Option<String>,
+    country: Option<String>,
+    proxy: Option<String>,
+}
+
+async fn create_phone_api(
+    State(state): State<AppState>,
+    Json(req): Json<CreatePhoneReq>,
+) -> impl IntoResponse {
+    let conn = state.db.lock().unwrap();
+    let preset = req.preset.as_deref().unwrap_or("poco-f6");
+    let runtime = req.runtime.as_deref().unwrap_or("qemu-redroid");
+    let country = req.country.as_deref().unwrap_or("JP");
+    let proxy = req.proxy.as_deref().unwrap_or("");
+    match phones::create_phone(&conn, req.name.trim(), preset, runtime, "", country, proxy) {
+        Ok(p) => {
+            let _ = phones::generate_phone_identity(&conn, &state.data_root, &p);
+            db::log_event(&conn, "INFO", "phone", &format!("API created phone '{}'", p.name));
+            (StatusCode::CREATED, Json(json!(p)))
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+async fn delete_phone_api(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    state.cancel_provisioner(&id);
+    if let Some(pid) = state.running_modems.lock().unwrap().remove(&id) {
+        adb::kill_pid(pid);
+    }
+    if let Some(pid) = state.running_proxies.lock().unwrap().remove(&id) {
+        adb::kill_pid(pid);
+    }
+    if let Some(pid) = state.running_viewers.lock().unwrap().remove(&id) {
+        adb::kill_pid(pid);
+    }
+    state.running_qmp.lock().unwrap().remove(&id);
+    let conn = state.db.lock().unwrap();
+    match phones::delete_phone(&conn, &id) {
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true, "deleted": id }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+async fn vm_reconcile_api(State(state): State<AppState>) -> impl IntoResponse {
+    let st = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        phones::reconcile_orphan_vms(
+            &st.db,
+            &st.running_phones,
+            &st.running_qmp,
+            &st.running_modems,
+        )
+    })
+    .await
+    .unwrap_or_else(|e| json!({ "error": e.to_string() }));
+    (StatusCode::OK, Json(res))
+}
+
+/// Real WebSocket endpoint (`ws://127.0.0.1:{port}/v1/profiles/{id}/human-ws`) for Bezier mouse & human typing.
+async fn profile_human_ws_api(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(cdp_port) = state.running_profile_cdp.lock().unwrap().get(&id).copied() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "profile_not_running" })),
+        )
+            .into_response();
+    };
+    let dr = state.data_root.clone();
+    ws.on_upgrade(move |socket| handle_human_ws(socket, cdp_port, dr, id))
+}
+
+async fn handle_human_ws(mut socket: WebSocket, cdp_port: u16, data_root: std::path::PathBuf, profile_id: String) {
+    let hello = json!({
+        "ok": true,
+        "endpoint": "human-ws",
+        "profile_id": profile_id,
+        "cdp_port": cdp_port,
+        "actions": ["move", "click", "type", "scroll", "navigate", "evaluate", "stealth"]
+    });
+    let _ = socket.send(Message::Text(hello.to_string().into())).await;
+
+    while let Some(Ok(msg)) = socket.recv().await {
+        let Message::Text(raw) = msg else { continue };
+        let parsed: Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = socket
+                    .send(Message::Text(json!({ "ok": false, "error": format!("invalid_json: {e}") }).to_string().into()))
+                    .await;
+                continue;
+            }
+        };
+        let req_id = parsed.get("id").cloned();
+        let action = parsed["action"].as_str().unwrap_or("").to_ascii_lowercase();
+        let dr = data_root.clone();
+        let pid = profile_id.clone();
+        let res = tokio::task::spawn_blocking(move || match action.as_str() {
+            "move" => {
+                let fx = parsed["from_x"].as_f64().unwrap_or(100.0);
+                let fy = parsed["from_y"].as_f64().unwrap_or(100.0);
+                let tx = parsed["x"].as_f64().unwrap_or(300.0);
+                let ty = parsed["y"].as_f64().unwrap_or(300.0);
+                profiles::cdp_human_move(cdp_port, fx, fy, tx, ty)
+            }
+            "click" => {
+                let x = parsed["x"].as_f64().unwrap_or(0.0);
+                let y = parsed["y"].as_f64().unwrap_or(0.0);
+                profiles::cdp_click(cdp_port, x, y)
+            }
+            "type" => {
+                let text = parsed["text"].as_str().unwrap_or("");
+                profiles::cdp_type(cdp_port, text)
+            }
+            "scroll" => {
+                let dy = parsed["delta_y"].as_f64().unwrap_or(320.0);
+                profiles::cdp_human_scroll(cdp_port, dy)
+            }
+            "navigate" => {
+                let url = parsed["url"].as_str().unwrap_or("about:blank");
+                profiles::cdp_navigate(cdp_port, url)
+            }
+            "evaluate" => {
+                let expr = parsed["expression"].as_str().unwrap_or("null");
+                profiles::cdp_evaluate(cdp_port, expr)
+            }
+            "stealth" => {
+                let fp = profiles::load_or_create_fingerprint(&dr, &pid);
+                profiles::apply_cdp_stealth_with_fp(
+                    cdp_port,
+                    &fp,
+                    parsed["timezone"].as_str(),
+                    parsed["locale"].as_str(),
+                )
+            }
+            other => Err(format!("unsupported_action: {other}")),
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+
+        let mut reply = match res {
+            Ok(data) => json!({ "ok": true, "result": data }),
+            Err(err) => json!({ "ok": false, "error": err }),
+        };
+        if let Some(rid) = req_id {
+            reply["id"] = rid;
+        }
+        if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
+            break;
+        }
     }
 }
 

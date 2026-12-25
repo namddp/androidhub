@@ -666,6 +666,171 @@ pub fn remove_isolated_avd(avd_name: &str) {
     }
 }
 
+/// Enumerates live VM/modem processes on Windows (`PID|NAME|CMDLINE`) for orphan adoption & cleanup.
+#[cfg(windows)]
+fn list_live_vm_processes() -> Vec<(u32, String, String)> {
+    let ps_cmd = "Get-CimInstance Win32_Process -Filter \"Name='qemu-system-x86_64.exe' OR Name='emulator.exe' OR Name='qemu-system-x86_64-headless.exe' OR Name='python.exe'\" | ForEach-Object { \"$($_.ProcessId)|$($_.Name)|$($_.CommandLine)\" }";
+    let mut cmd = adb::hidden_command(&PathBuf::from("powershell.exe"));
+    cmd.args(["-NoProfile", "-Command", ps_cmd]);
+    let Ok(out) = adb::run_command_with_timeout(&mut cmd, 8) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.splitn(3, '|');
+        if let (Some(pid_s), Some(name), Some(cmdline)) = (parts.next(), parts.next(), parts.next()) {
+            if let Ok(pid) = pid_s.trim().parse::<u32>() {
+                rows.push((pid, name.trim().to_ascii_lowercase(), cmdline.trim().to_string()));
+            }
+        }
+    }
+    rows
+}
+
+#[cfg(not(windows))]
+fn list_live_vm_processes() -> Vec<(u32, String, String)> {
+    Vec::new()
+}
+
+fn extract_u16_after(haystack: &str, needle: &str) -> Option<u16> {
+    let pos = haystack.find(needle)?;
+    let tail = &haystack[pos + needle.len()..];
+    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// Adopts live AndroidHub VMs matching active DB rows (restoring `running` state & PID/QMP tracking)
+/// and kills stale/deleted orphan emulator/QEMU/modem processes so they never leak gigabytes of RAM.
+pub fn reconcile_orphan_vms(
+    db: &std::sync::Arc<std::sync::Mutex<Connection>>,
+    running_phones: &std::sync::Arc<std::sync::Mutex<HashMap<String, u32>>>,
+    running_qmp: &std::sync::Arc<std::sync::Mutex<HashMap<String, u16>>>,
+    running_modems: &std::sync::Arc<std::sync::Mutex<HashMap<String, u32>>>,
+) -> Value {
+    let procs = list_live_vm_processes();
+    let phones = {
+        let conn = db.lock().unwrap();
+        list_phones(&conn).unwrap_or_default()
+    };
+
+    let mut adopted_phones: Vec<String> = Vec::new();
+    let mut killed_orphans: Vec<Value> = Vec::new();
+    let mut adopted_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let tracked_pids: std::collections::HashSet<u32> = running_phones
+        .lock()
+        .unwrap()
+        .values()
+        .copied()
+        .collect();
+
+    for (pid, name, cmdline) in &procs {
+        let lower_cmd = cmdline.to_ascii_lowercase();
+        if name == "qemu-system-x86_64.exe" && lower_cmd.contains("androidhubdata") {
+            let matched = phones.iter().find(|p| {
+                p.runtime == "qemu-redroid"
+                    && (lower_cmd.contains(&p.id.to_ascii_lowercase())
+                        || (!p.adb_serial.is_empty()
+                            && lower_cmd.contains(&format!("hostfwd=tcp:{}", p.adb_serial.to_ascii_lowercase()))))
+            });
+            if let Some(p) = matched {
+                let adb_port = extract_u16_after(&lower_cmd, "hostfwd=tcp:127.0.0.1:")
+                    .or_else(|| p.adb_serial.rsplit_once(':').and_then(|(_, prt)| prt.parse().ok()))
+                    .unwrap_or(6300);
+                let serial = format!("127.0.0.1:{adb_port}");
+                let qmp_port = extract_u16_after(&lower_cmd, "-qmp tcp:127.0.0.1:");
+                let qmp_alive = qmp_port
+                    .and_then(|qp| {
+                        let addr: std::net::SocketAddr = format!("127.0.0.1:{qp}").parse().ok()?;
+                        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250)).ok()
+                    })
+                    .is_some();
+                let already_tracked = tracked_pids.contains(pid);
+                if already_tracked || qmp_alive || adb::resolve_online_serial("qemu-redroid", &serial).is_ok() {
+                    running_phones.lock().unwrap().insert(p.id.clone(), *pid);
+                    if let Some(qp) = qmp_port {
+                        running_qmp.lock().unwrap().insert(p.id.clone(), qp);
+                    }
+                    let conn = db.lock().unwrap();
+                    let _ = set_phone_serial(&conn, &p.id, &serial);
+                    if !already_tracked {
+                        let _ = set_phone_state(&conn, &p.id, "running");
+                    }
+                    adopted_ids.insert(p.id.clone());
+                    adopted_phones.push(format!("{} (qemu pid={pid}, {serial})", p.name));
+                } else {
+                    adb::kill_pid(*pid);
+                    killed_orphans.push(json!({ "pid": pid, "name": name, "reason": "unresponsive_qemu" }));
+                }
+            } else {
+                adb::kill_pid(*pid);
+                killed_orphans.push(json!({ "pid": pid, "name": name, "reason": "deleted_or_unknown_qemu" }));
+            }
+        } else if (name == "emulator.exe" || name == "qemu-system-x86_64-headless.exe")
+            && lower_cmd.contains("ah_")
+        {
+            let matched = phones.iter().find(|p| {
+                p.runtime == "avd"
+                    && p.adb_serial.starts_with("ah_")
+                    && lower_cmd.contains(&p.adb_serial.to_ascii_lowercase())
+            });
+            if let Some(p) = matched {
+                let already_tracked = tracked_pids.contains(pid) || p.state == "booting";
+                if already_tracked || adb::find_serial_for_avd(&p.adb_serial).is_some() {
+                    if adopted_ids.insert(p.id.clone()) {
+                        running_phones.lock().unwrap().insert(p.id.clone(), *pid);
+                        if !already_tracked {
+                            let conn = db.lock().unwrap();
+                            let _ = set_phone_state(&conn, &p.id, "running");
+                        }
+                        adopted_phones.push(format!("{} (avd={}, pid={pid})", p.name, p.adb_serial));
+                    }
+                } else {
+                    adb::kill_pid(*pid);
+                    killed_orphans.push(json!({ "pid": pid, "name": name, "reason": "unresponsive_avd" }));
+                }
+            } else {
+                adb::kill_pid(*pid);
+                killed_orphans.push(json!({ "pid": pid, "name": name, "reason": "deleted_or_unknown_avd" }));
+            }
+        }
+    }
+
+    // Reconcile modem_sim.py helpers: adopt if phone was adopted, otherwise clean up orphan
+    for (pid, name, cmdline) in &procs {
+        if name == "python.exe" && cmdline.to_ascii_lowercase().contains("modem_sim.py") {
+            let owner = adopted_ids
+                .iter()
+                .find(|id| cmdline.to_ascii_lowercase().contains(&id.to_ascii_lowercase()))
+                .cloned();
+            if let Some(pid_owner) = owner {
+                running_modems.lock().unwrap().insert(pid_owner, *pid);
+            } else {
+                adb::kill_pid(*pid);
+                killed_orphans.push(json!({ "pid": pid, "name": "modem_sim.py", "reason": "orphan_modem" }));
+            }
+        }
+    }
+
+    if !adopted_phones.is_empty() || !killed_orphans.is_empty() {
+        let conn = db.lock().unwrap();
+        crate::db::log_event(
+            &conn,
+            "INFO",
+            "vm",
+            &format!(
+                "Reconciled VMs on startup: adopted={}, killed_orphans={}",
+                adopted_phones.len(),
+                killed_orphans.len()
+            ),
+        );
+    }
+
+    json!({
+        "adopted": adopted_phones,
+        "killed_orphans": killed_orphans,
+    })
+}
+
 /// Lock-free phone launcher: never holds SQLite Mutex across adb/emulator/qemu subprocess calls.
 pub fn start_phone_process_with_proxy(
     phone: &mut PhoneProfile,

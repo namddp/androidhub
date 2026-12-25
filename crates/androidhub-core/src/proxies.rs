@@ -89,12 +89,7 @@ pub fn add_proxy(
     .map_err(|e| e.to_string())?;
 
     if !password.is_empty() {
-        let _ = crate::credentials::save_proxy_secret(&id, password);
-        let _ = conn.execute(
-            "INSERT INTO proxy_secrets (account, value) VALUES (?1, ?2)
-             ON CONFLICT(account) DO UPDATE SET value = excluded.value",
-            params![id, password],
-        );
+        crate::credentials::save_proxy_secret_encrypted(conn, &id, password);
     }
 
     Ok(ProxyEntry {
@@ -356,18 +351,7 @@ pub fn check_proxy_tcp(conn: &Connection, id: &str) -> Result<ProxyCheckResult, 
         .find(|p| p.id == id)
         .ok_or_else(|| "Không tìm thấy proxy".to_string())?;
 
-    let password: String = crate::credentials::read_proxy_secret(id)
-        .ok()
-        .flatten()
-        .or_else(|| {
-            conn.query_row(
-                "SELECT value FROM proxy_secrets WHERE account = ?1",
-                [id],
-                |r| r.get(0),
-            )
-            .ok()
-        })
-        .unwrap_or_default();
+    let password = crate::credentials::read_proxy_secret_resolved(conn, id);
 
     let res = check_proxy_adhoc(
         id,

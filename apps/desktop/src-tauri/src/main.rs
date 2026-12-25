@@ -625,14 +625,7 @@ async fn phone_follow_network(
                 .into_iter()
                 .find(|px| phone.proxy.contains(&format!("{}:{}", px.host, px.port)))
                 .ok_or_else(|| "Hãy gắn Proxy (HTTP/SOCKS5) và Kiểm tra Proxy trước để khớp vùng tự động.".to_string())?;
-            let pw = credentials::read_proxy_secret(&px.id)
-                .ok()
-                .flatten()
-                .or_else(|| {
-                    conn.query_row("SELECT value FROM proxy_secrets WHERE account = ?1", [&px.id], |r| r.get(0))
-                        .ok()
-                })
-                .unwrap_or_default();
+            let pw = credentials::read_proxy_secret_resolved(&conn, &px.id);
             (phone, px, pw)
         };
 
@@ -1071,14 +1064,7 @@ async fn proxy_check(
                 .into_iter()
                 .find(|p| p.id == id)
                 .ok_or_else(|| "Không tìm thấy proxy".to_string())?;
-            let pw = credentials::read_proxy_secret(&id)
-                .ok()
-                .flatten()
-                .or_else(|| {
-                    conn.query_row("SELECT value FROM proxy_secrets WHERE account = ?1", [&id], |r| r.get(0))
-                        .ok()
-                })
-                .unwrap_or_default();
+            let pw = credentials::read_proxy_secret_resolved(&conn, &id);
             (px, pw)
         };
         let res = proxies::check_proxy_adhoc(&id, &px.protocol, &px.host, px.port, &px.username, &pw)?;
@@ -1236,6 +1222,16 @@ fn main() {
 
     let state = AppState::init(None).expect("Failed to initialize AndroidHub AppState");
     let api_state = state.clone();
+    let reconcile_state = state.clone();
+
+    std::thread::spawn(move || {
+        let _ = phones::reconcile_orphan_vms(
+            &reconcile_state.db,
+            &reconcile_state.running_phones,
+            &reconcile_state.running_qmp,
+            &reconcile_state.running_modems,
+        );
+    });
 
     tauri::async_runtime::spawn(async move {
         api::serve_local_api(api_state, 51790).await;

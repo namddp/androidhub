@@ -138,6 +138,280 @@ pub fn find_browser_exe() -> Option<PathBuf> {
     None
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrowserFingerprint {
+    pub seed: u32,
+    pub user_agent: String,
+    pub platform: String,
+    pub hardware_concurrency: u32,
+    pub device_memory: u32,
+    pub webgl_vendor: String,
+    pub webgl_renderer: String,
+    pub screen_w: u32,
+    pub screen_h: u32,
+    pub canvas_delta: [i32; 3],
+    pub audio_noise: f64,
+    pub fonts: Vec<String>,
+}
+
+/// Generates or loads a deterministic per-profile anti-detect fingerprint persisted in `profiles/<id>/fingerprint.json`.
+pub fn load_or_create_fingerprint(data_root: &Path, profile_id: &str) -> BrowserFingerprint {
+    let dir = data_root.join("profiles").join(profile_id);
+    let fp_path = dir.join("fingerprint.json");
+    if let Ok(raw) = std::fs::read_to_string(&fp_path) {
+        if let Ok(fp) = serde_json::from_str::<BrowserFingerprint>(&raw) {
+            return fp;
+        }
+    }
+    let mut rng = rand::rng();
+    let seed: u32 = rng.random_range(10_000..=9_999_999);
+    let chrome_majors = [131, 132, 133, 134, 135];
+    let major = chrome_majors[rng.random_range(0..chrome_majors.len())];
+    let user_agent = format!(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+    );
+    let gpu_pool = [
+        (
+            "Google Inc. (NVIDIA)",
+            "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        ),
+        (
+            "Google Inc. (NVIDIA)",
+            "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        ),
+        (
+            "Google Inc. (AMD)",
+            "ANGLE (AMD, AMD Radeon RX 6700 XT Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        ),
+        (
+            "Google Inc. (Intel)",
+            "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)",
+        ),
+    ];
+    let (vendor, renderer) = gpu_pool[rng.random_range(0..gpu_pool.len())];
+    let cores_pool = [4u32, 8, 12, 16];
+    let mem_pool = [8u32, 16];
+    let res_pool = [(1920u32, 1080u32), (2560, 1440), (1440, 900), (1600, 900)];
+    let (sw, sh) = res_pool[rng.random_range(0..res_pool.len())];
+    let delta = [
+        if rng.random_bool(0.5) { 1 } else { -1 },
+        if rng.random_bool(0.5) { 1 } else { -1 },
+        rng.random_range(-2..=2),
+    ];
+    let audio_noise = 1.0e-7 * ((seed % 97) as f64 + 1.0);
+    let fp = BrowserFingerprint {
+        seed,
+        user_agent,
+        platform: "Win32".into(),
+        hardware_concurrency: cores_pool[rng.random_range(0..cores_pool.len())],
+        device_memory: mem_pool[rng.random_range(0..mem_pool.len())],
+        webgl_vendor: vendor.into(),
+        webgl_renderer: renderer.into(),
+        screen_w: sw,
+        screen_h: sh,
+        canvas_delta: delta,
+        audio_noise,
+        fonts: vec![
+            "Arial".into(),
+            "Segoe UI".into(),
+            "Calibri".into(),
+            "Consolas".into(),
+            "Verdana".into(),
+            "Georgia".into(),
+            "Tahoma".into(),
+            "Times New Roman".into(),
+        ],
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(&fp_path, serde_json::to_string_pretty(&fp).unwrap_or_default());
+    fp
+}
+
+/// Scans `data_root/extensions/*` and `profiles/<id>/extensions/*` for unpacked Chromium extensions (`manifest.json`).
+pub fn collect_extension_dirs(data_root: &Path, profile_id: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for root in [
+        data_root.join("extensions"),
+        data_root.join("profiles").join(profile_id).join("extensions"),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() && p.join("manifest.json").exists() {
+                    dirs.push(p);
+                }
+            }
+        }
+    }
+    dirs
+}
+
+/// Collects installed custom font family names from `data_root/fonts` (`.ttf`, `.otf`, `.woff2`).
+pub fn collect_custom_fonts(data_root: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    let fonts_dir = data_root.join("fonts");
+    if let Ok(entries) = std::fs::read_dir(fonts_dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
+                if matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf" | "woff2") {
+                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                        names.push(stem.to_string());
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Builds deterministic anti-detect stealth JS covering webdriver, hardwareConcurrency, deviceMemory,
+/// WebGL/WebGL2 vendor/renderer, Canvas noise, AudioContext noise, Font metric jitter, and persistent TZ/locale.
+pub fn build_browser_stealth_js(fp: &BrowserFingerprint) -> String {
+    build_browser_stealth_js_with_tz(fp, None, None)
+}
+
+pub fn build_browser_stealth_js_with_tz(
+    fp: &BrowserFingerprint,
+    timezone: Option<&str>,
+    locale: Option<&str>,
+) -> String {
+    let vendor_js = serde_json::to_string(&fp.webgl_vendor).unwrap_or_else(|_| "\"Google Inc.\"".into());
+    let renderer_js = serde_json::to_string(&fp.webgl_renderer).unwrap_or_else(|_| "\"ANGLE\"".into());
+    let plat_js = serde_json::to_string(&fp.platform).unwrap_or_else(|_| "\"Win32\"".into());
+    let fonts_js = serde_json::to_string(&fp.fonts).unwrap_or_else(|_| "[]".into());
+    let tz_js = match timezone.filter(|s| !s.trim().is_empty()) {
+        Some(t) => serde_json::to_string(t).unwrap_or_else(|_| "null".into()),
+        None => "null".into(),
+    };
+    let loc_js = match locale.filter(|s| !s.trim().is_empty()) {
+        Some(l) => serde_json::to_string(l).unwrap_or_else(|_| "null".into()),
+        None => "null".into(),
+    };
+    let dr = fp.canvas_delta[0];
+    let dg = fp.canvas_delta[1];
+    let db = fp.canvas_delta[2];
+    let seed = fp.seed;
+    let hc = fp.hardware_concurrency;
+    let dm = fp.device_memory;
+    let anoise = fp.audio_noise;
+
+    format!(
+        r#"(() => {{
+  try {{
+    const SEED = {seed};
+    const VENDOR = {vendor_js};
+    const RENDERER = {renderer_js};
+    const ALLOW_FONTS = new Set({fonts_js}.map(f => f.toLowerCase()));
+    const TZ_OVERRIDE = {tz_js};
+    const LOC_OVERRIDE = {loc_js};
+
+    // 1. Core navigator & automation masks (configurable: true so /stealth can hot-update live tabs)
+    Object.defineProperty(navigator, 'webdriver', {{ get: () => undefined, configurable: true }});
+    Object.defineProperty(navigator, 'hardwareConcurrency', {{ get: () => {hc}, configurable: true }});
+    Object.defineProperty(navigator, 'deviceMemory', {{ get: () => {dm}, configurable: true }});
+    Object.defineProperty(navigator, 'platform', {{ get: () => {plat_js}, configurable: true }});
+    if (LOC_OVERRIDE) {{
+      Object.defineProperty(navigator, 'language', {{ get: () => LOC_OVERRIDE, configurable: true }});
+      Object.defineProperty(navigator, 'languages', {{ get: () => [LOC_OVERRIDE, LOC_OVERRIDE.split('-')[0]], configurable: true }});
+    }}
+    if (TZ_OVERRIDE && window.Intl && Intl.DateTimeFormat) {{
+      const origResolved = Intl.DateTimeFormat.prototype.resolvedOptions;
+      Intl.DateTimeFormat.prototype.resolvedOptions = function() {{
+        const opt = origResolved.apply(this, arguments);
+        opt.timeZone = TZ_OVERRIDE;
+        if (LOC_OVERRIDE) opt.locale = LOC_OVERRIDE;
+        return opt;
+      }};
+    }}
+    if (!window.chrome) {{ window.chrome = {{ runtime: {{}} }}; }}
+
+    // 2. WebGL & WebGL2 GPU vendor/renderer mask
+    const patchWebGL = (Ctor) => {{
+      if (!Ctor || !Ctor.prototype) return;
+      const orig = Ctor.prototype.getParameter;
+      Ctor.prototype.getParameter = function(p) {{
+        if (p === 37445) return VENDOR;
+        if (p === 37446) return RENDERER;
+        return orig.apply(this, arguments);
+      }};
+    }};
+    patchWebGL(window.WebGLRenderingContext);
+    patchWebGL(window.WebGL2RenderingContext);
+
+    // 3. Deterministic Canvas 2D fingerprint noise
+    const origGetImageData = CanvasRenderingContext2D.prototype.getImageData;
+    CanvasRenderingContext2D.prototype.getImageData = function() {{
+      const img = origGetImageData.apply(this, arguments);
+      const d = img.data;
+      const step = Math.max(4, Math.floor(d.length / 64));
+      for (let i = 0; i + 3 < d.length; i += step) {{
+        d[i] = Math.max(0, Math.min(255, d[i] + ({dr})));
+        d[i + 1] = Math.max(0, Math.min(255, d[i + 1] + ({dg})));
+        d[i + 2] = Math.max(0, Math.min(255, d[i + 2] + ({db})));
+      }}
+      return img;
+    }};
+    const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
+    HTMLCanvasElement.prototype.toDataURL = function() {{
+      try {{
+        const ctx = this.getContext('2d');
+        if (ctx && this.width > 0 && this.height > 0) {{
+          const px = origGetImageData.call(ctx, 0, 0, 1, 1);
+          px.data[0] = Math.max(0, Math.min(255, px.data[0] + ({dr})));
+          ctx.putImageData(px, 0, 0);
+        }}
+      }} catch (_) {{}}
+      return origToDataURL.apply(this, arguments);
+    }};
+
+    // 4. Deterministic AudioContext / AudioBuffer micro-noise
+    if (window.AudioBuffer && AudioBuffer.prototype.getChannelData) {{
+      const origGetChannel = AudioBuffer.prototype.getChannelData;
+      AudioBuffer.prototype.getChannelData = function() {{
+        const buf = origGetChannel.apply(this, arguments);
+        if (buf && !buf.__ahNoised) {{
+          for (let i = 0; i < buf.length; i += 100) {{
+            buf[i] = buf[i] + ({anoise} * (((SEED + i) % 7) - 3));
+          }}
+          try {{ Object.defineProperty(buf, '__ahNoised', {{ value: true }}); }} catch (_) {{}}
+        }}
+        return buf;
+      }};
+    }}
+
+    // 5. Font measurement micro-jitter & font allowlist consistency
+    const origMeasure = CanvasRenderingContext2D.prototype.measureText;
+    CanvasRenderingContext2D.prototype.measureText = function(txt) {{
+      const m = origMeasure.apply(this, arguments);
+      const jitter = ((SEED % 19) - 9) * 0.0001;
+      try {{
+        return new Proxy(m, {{
+          get(target, prop) {{
+            if (prop === 'width') return target.width + jitter;
+            const v = target[prop];
+            return typeof v === 'function' ? v.bind(target) : v;
+          }}
+        }});
+      }} catch (_) {{
+        return m;
+      }}
+    }};
+    if (document.fonts && document.fonts.check) {{
+      const origCheck = document.fonts.check.bind(document.fonts);
+      document.fonts.check = function(fontSpec, text) {{
+        const low = String(fontSpec || '').toLowerCase();
+        for (const f of ALLOW_FONTS) {{
+          if (low.includes(f)) return true;
+        }}
+        return origCheck(fontSpec, text);
+      }};
+    }}
+  }} catch (_) {{}}
+}})();"#
+    )
+}
+
 pub fn start_profile_process(
     profile: &BrowserProfile,
     data_root: &Path,
@@ -153,6 +427,14 @@ pub fn start_profile_process(
     let user_data = data_root.join("profiles").join(&profile.id);
     std::fs::create_dir_all(&user_data).map_err(|e| e.to_string())?;
 
+    let mut fp = load_or_create_fingerprint(data_root, &profile.id);
+    for custom_font in collect_custom_fonts(data_root) {
+        if !fp.fonts.iter().any(|f| f.eq_ignore_ascii_case(&custom_font)) {
+            fp.fonts.push(custom_font);
+        }
+    }
+    let ext_dirs = collect_extension_dirs(data_root, &profile.id);
+
     let cdp_port = phone_runtime::pick_free_port(9222);
     let mut cmd = std::process::Command::new(browser);
     cmd.arg(format!("--user-data-dir={}", user_data.display()))
@@ -161,7 +443,13 @@ pub fn start_profile_process(
         .arg("--disable-blink-features=AutomationControlled")
         .arg("--disable-infobars")
         .arg("--no-first-run")
-        .arg("--no-default-browser-check");
+        .arg("--no-default-browser-check")
+        .arg(format!("--window-size={},{}", fp.screen_w, fp.screen_h))
+        .arg(format!("--user-agent={}", fp.user_agent));
+    if !ext_dirs.is_empty() {
+        let joined: Vec<String> = ext_dirs.iter().map(|p| p.to_string_lossy().to_string()).collect();
+        cmd.arg(format!("--load-extension={}", joined.join(",")));
+    }
     if profile.window_hidden {
         cmd.arg("--headless=new");
     }
@@ -175,12 +463,13 @@ pub fn start_profile_process(
     running_cdp.insert(profile.id.clone(), cdp_port);
     set_profile_state(conn, &profile.id, "running")?;
 
-    // Best-effort live stealth injection right after CDP comes online
+    // Best-effort live full-fingerprint stealth injection right after CDP comes online
     let stealth_port = cdp_port;
+    let fp_clone = fp;
     std::thread::spawn(move || {
-        for _ in 0..10 {
+        for _ in 0..12 {
             std::thread::sleep(Duration::from_millis(350));
-            if apply_cdp_stealth(stealth_port, None, None).is_ok() {
+            if apply_cdp_stealth_with_fp(stealth_port, &fp_clone, None, None).is_ok() {
                 break;
             }
         }
@@ -251,7 +540,7 @@ pub fn get_profile_automation(
         http_endpoint: format!("http://127.0.0.1:{cdp_port}"),
         ws_endpoint,
         page_ws_endpoint,
-        human_ws_endpoint: format!("http://127.0.0.1:51790/v1/profiles/{profile_id}/browser"),
+        human_ws_endpoint: format!("ws://127.0.0.1:51790/v1/profiles/{profile_id}/human-ws"),
         browser,
         window_hidden,
     })
@@ -312,73 +601,93 @@ fn ws_read_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), String> {
     Ok((opcode, data))
 }
 
-/// Real RFC 6455 CDP WebSocket RPC call against a running Chromium instance.
-pub fn cdp_ws_command(cdp_port: u16, ws_path: &str, method: &str, params: Value) -> Result<Value, String> {
-    let addr = format!("127.0.0.1:{cdp_port}")
-        .parse()
-        .map_err(|_| "Port CDP không hợp lệ".to_string())?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
-        .map_err(|e| format!("Không kết nối được CDP :{cdp_port}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
+/// Reusable RFC 6455 CDP WebSocket session so Bezier mouse moves & human typing stream over one connection.
+pub struct CdpSession {
+    stream: TcpStream,
+    next_id: u64,
+}
 
-    let mut rng = rand::rng();
-    let key_bytes: [u8; 16] = rng.random();
-    let ws_key = base64::engine::general_purpose::STANDARD.encode(key_bytes);
+impl CdpSession {
+    pub fn connect(cdp_port: u16, ws_path: &str) -> Result<Self, String> {
+        let addr = format!("127.0.0.1:{cdp_port}")
+            .parse()
+            .map_err(|_| "Port CDP không hợp lệ".to_string())?;
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+            .map_err(|e| format!("Không kết nối được CDP :{cdp_port}: {e}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
 
-    let handshake = format!(
-        "GET {ws_path} HTTP/1.1\r\n\
-         Host: 127.0.0.1:{cdp_port}\r\n\
-         Upgrade: websocket\r\n\
-         Connection: Upgrade\r\n\
-         Sec-WebSocket-Key: {ws_key}\r\n\
-         Sec-WebSocket-Version: 13\r\n\r\n"
-    );
-    stream
-        .write_all(handshake.as_bytes())
-        .map_err(|e| format!("CDP handshake lỗi: {e}"))?;
+        let mut rng = rand::rng();
+        let key_bytes: [u8; 16] = rng.random();
+        let ws_key = base64::engine::general_purpose::STANDARD.encode(key_bytes);
 
-    // Read HTTP response headers byte-by-byte until \r\n\r\n
-    let mut hdr = Vec::with_capacity(512);
-    let mut byte = [0u8; 1];
-    while hdr.len() < 4096 {
-        stream.read_exact(&mut byte).map_err(|e| format!("CDP upgrade đọc lỗi: {e}"))?;
-        hdr.push(byte[0]);
-        if hdr.ends_with(b"\r\n\r\n") {
-            break;
+        let handshake = format!(
+            "GET {ws_path} HTTP/1.1\r\n\
+             Host: 127.0.0.1:{cdp_port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: {ws_key}\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream
+            .write_all(handshake.as_bytes())
+            .map_err(|e| format!("CDP handshake lỗi: {e}"))?;
+
+        let mut hdr = Vec::with_capacity(512);
+        let mut byte = [0u8; 1];
+        while hdr.len() < 4096 {
+            stream
+                .read_exact(&mut byte)
+                .map_err(|e| format!("CDP upgrade đọc lỗi: {e}"))?;
+            hdr.push(byte[0]);
+            if hdr.ends_with(b"\r\n\r\n") {
+                break;
+            }
         }
+        let hdr_str = String::from_utf8_lossy(&hdr);
+        if !hdr_str.contains("101") {
+            return Err(format!(
+                "CDP WebSocket bị từ chối: {}",
+                hdr_str.lines().next().unwrap_or("")
+            ));
+        }
+        Ok(Self { stream, next_id: 100 })
     }
-    let hdr_str = String::from_utf8_lossy(&hdr);
-    if !hdr_str.contains("101") {
-        return Err(format!("CDP WebSocket bị từ chối: {}", hdr_str.lines().next().unwrap_or("")));
-    }
 
-    let req_id = 101u64;
-    let msg = json!({ "id": req_id, "method": method, "params": params }).to_string();
-    ws_send_text_frame(&mut stream, msg.as_bytes())?;
+    pub fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.next_id += 1;
+        let req_id = self.next_id;
+        let msg = json!({ "id": req_id, "method": method, "params": params }).to_string();
+        ws_send_text_frame(&mut self.stream, msg.as_bytes())?;
 
-    for _ in 0..32 {
-        let (opcode, data) = ws_read_frame(&mut stream)?;
-        if opcode == 0x08 {
-            return Err("CDP WebSocket đã đóng kết nối".into());
-        }
-        if opcode == 0x09 {
-            // Ping -> Pong
-            let _ = stream.write_all(&[0x8A, 0x80, 0, 0, 0, 0]);
-            continue;
-        }
-        if opcode == 0x01 || opcode == 0x00 {
-            if let Ok(v) = serde_json::from_slice::<Value>(&data) {
-                if v.get("id").and_then(|x| x.as_u64()) == Some(req_id) {
-                    if let Some(err) = v.get("error") {
-                        return Err(format!("CDP lỗi: {err}"));
+        for _ in 0..48 {
+            let (opcode, data) = ws_read_frame(&mut self.stream)?;
+            if opcode == 0x08 {
+                return Err("CDP WebSocket đã đóng kết nối".into());
+            }
+            if opcode == 0x09 {
+                let _ = self.stream.write_all(&[0x8A, 0x80, 0, 0, 0, 0]);
+                continue;
+            }
+            if opcode == 0x01 || opcode == 0x00 {
+                if let Ok(v) = serde_json::from_slice::<Value>(&data) {
+                    if v.get("id").and_then(|x| x.as_u64()) == Some(req_id) {
+                        if let Some(err) = v.get("error") {
+                            return Err(format!("CDP lỗi: {err}"));
+                        }
+                        return Ok(v.get("result").cloned().unwrap_or_else(|| json!({})));
                     }
-                    return Ok(v.get("result").cloned().unwrap_or_else(|| json!({})));
                 }
             }
         }
+        Err("Không nhận được phản hồi CDP phù hợp".into())
     }
-    Err("Không nhận được phản hồi CDP phù hợp".into())
+}
+
+/// Real RFC 6455 CDP WebSocket RPC call against a running Chromium instance.
+pub fn cdp_ws_command(cdp_port: u16, ws_path: &str, method: &str, params: Value) -> Result<Value, String> {
+    let mut sess = CdpSession::connect(cdp_port, ws_path)?;
+    sess.call(method, params)
 }
 
 fn ws_path_from_url(ws_url: &str) -> Result<String, String> {
@@ -424,25 +733,73 @@ pub fn cdp_evaluate(cdp_port: u16, expression: &str) -> Result<Value, String> {
     )
 }
 
+/// Moves the browser mouse cursor along an organic cubic Bezier curve with S-curve velocity.
+pub fn cdp_human_move(cdp_port: u16, from_x: f64, from_y: f64, to_x: f64, to_y: f64) -> Result<Value, String> {
+    let path = active_page_ws_path(cdp_port)?;
+    let mut sess = CdpSession::connect(cdp_port, &path)?;
+    let pts = crate::human_touch::generate_human_swipe_points(
+        from_x.round() as i32,
+        from_y.round() as i32,
+        to_x.round() as i32,
+        to_y.round() as i32,
+        240,
+    );
+    for pt in &pts {
+        let _ = sess.call(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseMoved", "x": pt.x, "y": pt.y, "button": "none" }),
+        )?;
+        std::thread::sleep(Duration::from_millis((pt.delay_ms as u64).min(18)));
+    }
+    Ok(json!({ "moved": true, "x": to_x, "y": to_y, "points": pts.len() }))
+}
+
+/// Human-like click: approaches target along a curved Bezier path before mousePressed/mouseReleased.
 pub fn cdp_click(cdp_port: u16, x: f64, y: f64) -> Result<Value, String> {
     let path = active_page_ws_path(cdp_port)?;
-    let _ = cdp_ws_command(
-        cdp_port,
-        &path,
+    let mut sess = CdpSession::connect(cdp_port, &path)?;
+    let mut rng = rand::rng();
+    let start_x = (x + rng.random_range(-160.0..160.0)).max(8.0);
+    let start_y = (y + rng.random_range(-120.0..120.0)).max(8.0);
+    let pts = crate::human_touch::generate_human_swipe_points(
+        start_x.round() as i32,
+        start_y.round() as i32,
+        x.round() as i32,
+        y.round() as i32,
+        220,
+    );
+    for pt in &pts {
+        let _ = sess.call(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseMoved", "x": pt.x, "y": pt.y, "button": "none" }),
+        )?;
+        std::thread::sleep(Duration::from_millis((pt.delay_ms as u64).min(15)));
+    }
+    std::thread::sleep(Duration::from_millis(rng.random_range(28..=70)));
+    let _ = sess.call(
         "Input.dispatchMouseEvent",
         json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 }),
     )?;
-    cdp_ws_command(
-        cdp_port,
-        &path,
+    std::thread::sleep(Duration::from_millis(rng.random_range(42..=95)));
+    let res = sess.call(
         "Input.dispatchMouseEvent",
         json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1 }),
-    )
+    )?;
+    Ok(json!({ "clicked": true, "mode": "bezier-human", "points": pts.len(), "cdp": res }))
 }
 
+/// Human-cadence text typing over a single CDP WebSocket session.
 pub fn cdp_type(cdp_port: u16, text: &str) -> Result<Value, String> {
     let path = active_page_ws_path(cdp_port)?;
-    cdp_ws_command(cdp_port, &path, "Input.insertText", json!({ "text": text }))
+    let mut sess = CdpSession::connect(cdp_port, &path)?;
+    let mut rng = rand::rng();
+    let mut count = 0usize;
+    for ch in text.chars() {
+        let _ = sess.call("Input.insertText", json!({ "text": ch.to_string() }))?;
+        count += 1;
+        std::thread::sleep(Duration::from_millis(rng.random_range(40..=115)));
+    }
+    Ok(json!({ "typed": count, "mode": "human-cadence" }))
 }
 
 pub fn cdp_human_scroll(cdp_port: u16, delta_y: f64) -> Result<Value, String> {
@@ -486,56 +843,75 @@ pub fn cdp_set_cookies(cdp_port: u16, cookies: Vec<Value>) -> Result<usize, Stri
     Ok(count)
 }
 
+/// Injects full anti-detect fingerprint stealth (Canvas/Audio/WebGL2/Fonts/UA/hardwareConcurrency) over live CDP.
+pub fn apply_cdp_stealth_with_fp(
+    cdp_port: u16,
+    fp: &BrowserFingerprint,
+    timezone: Option<&str>,
+    locale: Option<&str>,
+) -> Result<Value, String> {
+    let path = active_page_ws_path(cdp_port)?;
+    let mut sess = CdpSession::connect(cdp_port, &path)?;
+    let stealth_js = build_browser_stealth_js_with_tz(fp, timezone, locale);
+
+    let mut ua_params = json!({
+        "userAgent": fp.user_agent,
+        "platform": fp.platform,
+    });
+    if let Some(loc) = locale.filter(|s| !s.trim().is_empty()) {
+        ua_params["acceptLanguage"] = json!(loc);
+    }
+    let _ = sess.call("Emulation.setUserAgentOverride", ua_params);
+    let _ = sess.call(
+        "Page.addScriptToEvaluateOnNewDocument",
+        json!({ "source": stealth_js }),
+    )?;
+    let _ = sess.call("Runtime.evaluate", json!({ "expression": stealth_js }));
+    if let Some(tz) = timezone.filter(|s| !s.trim().is_empty()) {
+        let _ = sess.call("Emulation.setTimezoneOverride", json!({ "timezoneId": tz }));
+    }
+    if let Some(loc) = locale.filter(|s| !s.trim().is_empty()) {
+        let _ = sess.call("Emulation.setLocaleOverride", json!({ "locale": loc }));
+    }
+    Ok(json!({
+        "stealth_applied": true,
+        "timezone": timezone,
+        "locale": locale,
+        "fingerprint": {
+            "seed": fp.seed,
+            "user_agent": fp.user_agent,
+            "hardware_concurrency": fp.hardware_concurrency,
+            "device_memory": fp.device_memory,
+            "webgl_vendor": fp.webgl_vendor,
+            "webgl_renderer": fp.webgl_renderer,
+            "canvas_protected": true,
+            "audio_protected": true,
+            "fonts_protected": true,
+        }
+    }))
+}
+
 /// Injects anti-detect fingerprint stealth script + optional timezone/locale override over live CDP.
 pub fn apply_cdp_stealth(
     cdp_port: u16,
     timezone: Option<&str>,
     locale: Option<&str>,
 ) -> Result<Value, String> {
-    let path = active_page_ws_path(cdp_port)?;
-    let stealth_js = r#"
-        (() => {
-          try {
-            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-            if (!window.chrome) { window.chrome = { runtime: {} }; }
-            const getParam = WebGLRenderingContext.prototype.getParameter;
-            WebGLRenderingContext.prototype.getParameter = function(p) {
-              if (p === 37445) return 'Google Inc. (NVIDIA)';
-              if (p === 37446) return 'ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)';
-              return getParam.apply(this, arguments);
-            };
-          } catch (_) {}
-        })();
-    "#;
-    let _ = cdp_ws_command(
-        cdp_port,
-        &path,
-        "Page.addScriptToEvaluateOnNewDocument",
-        json!({ "source": stealth_js }),
-    )?;
-    let _ = cdp_ws_command(
-        cdp_port,
-        &path,
-        "Runtime.evaluate",
-        json!({ "expression": stealth_js }),
-    );
-    if let Some(tz) = timezone.filter(|s| !s.trim().is_empty()) {
-        let _ = cdp_ws_command(
-            cdp_port,
-            &path,
-            "Emulation.setTimezoneOverride",
-            json!({ "timezoneId": tz }),
-        );
-    }
-    if let Some(loc) = locale.filter(|s| !s.trim().is_empty()) {
-        let _ = cdp_ws_command(
-            cdp_port,
-            &path,
-            "Emulation.setLocaleOverride",
-            json!({ "locale": loc }),
-        );
-    }
-    Ok(json!({ "stealth_applied": true, "timezone": timezone, "locale": locale }))
+    let default_fp = BrowserFingerprint {
+        seed: 424242,
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36".into(),
+        platform: "Win32".into(),
+        hardware_concurrency: 8,
+        device_memory: 16,
+        webgl_vendor: "Google Inc. (NVIDIA)".into(),
+        webgl_renderer: "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)".into(),
+        screen_w: 1920,
+        screen_h: 1080,
+        canvas_delta: [1, -1, 1],
+        audio_noise: 1.7e-7,
+        fonts: vec!["Arial".into(), "Segoe UI".into(), "Calibri".into(), "Verdana".into()],
+    };
+    apply_cdp_stealth_with_fp(cdp_port, &default_fp, timezone, locale)
 }
 
 /// Real Win32 window visibility/state control for a running Chromium profile (walks full PID tree).

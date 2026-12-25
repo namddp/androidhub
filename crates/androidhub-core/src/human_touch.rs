@@ -1,7 +1,11 @@
-use crate::adb;
+use crate::{adb, qemu_runner};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TouchDeviceCaps {
@@ -342,8 +346,208 @@ fn execute_evdev_frames(
     Ok("evdev-sendevent")
 }
 
-/// Human-like single tap via native kernel evdev Multi-Touch Protocol B (falls back to `adb_tap`).
+/// Maps pixel coordinate `(val / screen_max)` into QEMU `virtio-tablet` absolute range `[0, 32767]`.
+pub fn map_to_qmp_abs(val: f64, screen_max: i32) -> i32 {
+    map_to_evdev(val, screen_max, 32767)
+}
+
+/// Builds a QEMU QMP `input-send-event` JSON command for host-side `virtio-tablet` injection (zero guest root!).
+/// Leaving `device` as `None` lets QEMU route natively to the active `virtio-tablet-pci` backend across QEMU 2.6–10.x.
+pub fn build_qmp_input_command(device: Option<&str>, x_abs: i32, y_abs: i32, btn_down: Option<bool>) -> Value {
+    let mut events = vec![
+        json!({ "type": "abs", "data": { "axis": "x", "value": x_abs.clamp(0, 32767) } }),
+        json!({ "type": "abs", "data": { "axis": "y", "value": y_abs.clamp(0, 32767) } }),
+    ];
+    if let Some(down) = btn_down {
+        events.push(json!({ "type": "btn", "data": { "down": down, "button": "left" } }));
+    }
+    let mut arguments = json!({ "events": events });
+    if let Some(dev) = device {
+        arguments["device"] = json!(dev);
+    }
+    json!({
+        "execute": "input-send-event",
+        "arguments": arguments,
+    })
+}
+
+fn qmp_port_from_serial(serial: &str) -> Option<u16> {
+    let (host, port_s) = serial.trim().rsplit_once(':')?;
+    if host != "127.0.0.1" && !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let adb_port: u16 = port_s.parse().ok()?;
+    if (6300..=6499).contains(&adb_port) {
+        Some(qemu_runner::default_qmp_port_for_adb(adb_port))
+    } else {
+        None
+    }
+}
+
+fn query_screen_size_fast(serial: &str) -> (i32, i32) {
+    if let Ok(raw) = adb::adb_shell_timeout(serial, &["wm", "size"], 4) {
+        for line in raw.lines().rev() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed
+                .strip_prefix("Override size:")
+                .or_else(|| trimmed.strip_prefix("Physical size:"))
+            {
+                if let Some((w_s, h_s)) = rest.trim().split_once('x') {
+                    if let (Ok(w), Ok(h)) = (w_s.trim().parse::<i32>(), h_s.trim().parse::<i32>()) {
+                        if w > 100 && h > 100 {
+                            return (w, h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (1220, 2712)
+}
+
+struct QmpClient {
+    writer: TcpStream,
+    reader: BufReader<TcpStream>,
+}
+
+impl QmpClient {
+    fn connect(port: u16) -> Result<Self, String> {
+        let addr = format!("127.0.0.1:{port}")
+            .parse()
+            .map_err(|_| "Port QMP không hợp lệ".to_string())?;
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(350))
+            .map_err(|e| format!("Không kết nối được QMP :{port}: {e}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let reader_stream = stream.try_clone().map_err(|e| e.to_string())?;
+        let mut client = Self {
+            writer: stream,
+            reader: BufReader::new(reader_stream),
+        };
+        // Read QMP greeting line
+        let mut line = String::new();
+        client
+            .reader
+            .read_line(&mut line)
+            .map_err(|e| format!("QMP greeting lỗi: {e}"))?;
+        // Enter command mode
+        client.exec(&json!({ "execute": "qmp_capabilities" }))?;
+        Ok(client)
+    }
+
+    fn exec(&mut self, cmd: &Value) -> Result<(), String> {
+        let payload = format!("{}\r\n", cmd);
+        self.writer
+            .write_all(payload.as_bytes())
+            .map_err(|e| format!("QMP gửi lỗi: {e}"))?;
+        // Read response lines until we see `return` or `error` (skipping async `event` notifications)
+        for _ in 0..8 {
+            let mut line = String::new();
+            let n = self
+                .reader
+                .read_line(&mut line)
+                .map_err(|e| format!("QMP đọc lỗi: {e}"))?;
+            if n == 0 {
+                return Err("QMP đóng kết nối".into());
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                if v.get("return").is_some() {
+                    return Ok(());
+                }
+                if let Some(err) = v.get("error") {
+                    return Err(format!("QMP error: {err}"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn try_qmp_human_tap(serial: &str, x: i32, y: i32) -> Option<String> {
+    let port = qmp_port_from_serial(serial)?;
+    let mut qmp = QmpClient::connect(port).ok()?;
+    let (sw, sh) = query_screen_size_fast(serial);
+    let mut rng = rand::rng();
+    let jx = (x as f64) + rng.random_range(-3.0..3.0);
+    let jy = (y as f64) + rng.random_range(-3.0..3.0);
+    let ax1 = map_to_qmp_abs(jx, sw);
+    let ay1 = map_to_qmp_abs(jy, sh);
+    let ax2 = map_to_qmp_abs(jx + rng.random_range(-1.5..1.5), sw);
+    let ay2 = map_to_qmp_abs(jy + rng.random_range(-1.5..1.5), sh);
+    let hold_ms = rng.random_range(65..=135u64);
+
+    qmp.exec(&build_qmp_input_command(None, ax1, ay1, Some(true)))
+        .ok()?;
+    std::thread::sleep(Duration::from_millis((hold_ms * 55) / 100));
+    qmp.exec(&build_qmp_input_command(None, ax2, ay2, None))
+        .ok()?;
+    std::thread::sleep(Duration::from_millis((hold_ms * 45) / 100));
+    qmp.exec(&build_qmp_input_command(None, ax2, ay2, Some(false)))
+        .ok()?;
+    Some(format!("qmp-virtio-input (127.0.0.1:{port})"))
+}
+
+fn try_qmp_human_swipe(
+    serial: &str,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    duration_ms: u32,
+) -> Option<String> {
+    let port = qmp_port_from_serial(serial)?;
+    let mut qmp = QmpClient::connect(port).ok()?;
+    let (sw, sh) = query_screen_size_fast(serial);
+    let pts = generate_human_swipe_points(x1, y1, x2, y2, duration_ms);
+
+    for (idx, pt) in pts.iter().enumerate() {
+        let ax = map_to_qmp_abs(pt.x, sw);
+        let ay = map_to_qmp_abs(pt.y, sh);
+        let btn = if idx == 0 { Some(true) } else { None };
+        qmp.exec(&build_qmp_input_command(None, ax, ay, btn))
+            .ok()?;
+        std::thread::sleep(Duration::from_millis(pt.delay_ms as u64));
+    }
+    if let Some(last) = pts.last() {
+        let ax = map_to_qmp_abs(last.x, sw);
+        let ay = map_to_qmp_abs(last.y, sh);
+        qmp.exec(&build_qmp_input_command(None, ax, ay, Some(false)))
+            .ok()?;
+    }
+    Some(format!("qmp-virtio-input-bezier (127.0.0.1:{port}, {} pts)", pts.len()))
+}
+
+fn try_qmp_human_long_press(serial: &str, x: i32, y: i32, hold_ms: u32) -> Option<String> {
+    let port = qmp_port_from_serial(serial)?;
+    let mut qmp = QmpClient::connect(port).ok()?;
+    let (sw, sh) = query_screen_size_fast(serial);
+    let dur = hold_ms.clamp(400, 5000);
+    let steps = (dur / 120).clamp(4, 32);
+    let step_ms = (dur as u64) / (steps as u64);
+    let mut rng = rand::rng();
+
+    let mut last_x = map_to_qmp_abs(x as f64, sw);
+    let mut last_y = map_to_qmp_abs(y as f64, sh);
+    for i in 0..=steps {
+        let jx = (x as f64) + rng.random_range(-1.4..1.4);
+        let jy = (y as f64) + rng.random_range(-1.4..1.4);
+        last_x = map_to_qmp_abs(jx, sw);
+        last_y = map_to_qmp_abs(jy, sh);
+        let btn = if i == 0 { Some(true) } else { None };
+        qmp.exec(&build_qmp_input_command(None, last_x, last_y, btn))
+            .ok()?;
+        std::thread::sleep(Duration::from_millis(step_ms));
+    }
+    qmp.exec(&build_qmp_input_command(None, last_x, last_y, Some(false)))
+        .ok()?;
+    Some(format!("qmp-virtio-input-longpress (127.0.0.1:{port}, {dur}ms)"))
+}
+
+/// Human-like single tap: prefers zero-root host-side QEMU QMP `virtio-input`, then native evdev MT, then `adb_tap`.
 pub fn human_tap(serial: &str, data_root: &Path, x: i32, y: i32) -> Result<String, String> {
+    if let Some(mode) = try_qmp_human_tap(serial, x, y) {
+        return Ok(mode);
+    }
     let Ok(caps) = detect_touch_device(serial) else {
         adb::adb_tap(serial, x, y)?;
         return Ok("adb-fallback".into());
@@ -395,7 +599,7 @@ pub fn human_tap(serial: &str, data_root: &Path, x: i32, y: i32) -> Result<Strin
     }
 }
 
-/// Human-like curved Bezier swipe with S-curve velocity and pressure profile via native kernel evdev MT.
+/// Human-like curved Bezier swipe: prefers host-side QEMU QMP `virtio-input`, then native evdev MT.
 pub fn human_swipe(
     serial: &str,
     data_root: &Path,
@@ -405,6 +609,9 @@ pub fn human_swipe(
     y2: i32,
     duration_ms: u32,
 ) -> Result<String, String> {
+    if let Some(mode) = try_qmp_human_swipe(serial, x1, y1, x2, y2, duration_ms) {
+        return Ok(mode);
+    }
     let Ok(caps) = detect_touch_device(serial) else {
         adb::adb_swipe(serial, x1, y1, x2, y2, duration_ms)?;
         return Ok("adb-fallback".into());
@@ -452,7 +659,7 @@ pub fn human_swipe(
     }
 }
 
-/// Human-like long press with subtle finger tremor and steady pressure drift.
+/// Human-like long press: prefers host-side QEMU QMP `virtio-input`, then native evdev MT.
 pub fn human_long_press(
     serial: &str,
     data_root: &Path,
@@ -460,6 +667,9 @@ pub fn human_long_press(
     y: i32,
     hold_ms: u32,
 ) -> Result<String, String> {
+    if let Some(mode) = try_qmp_human_long_press(serial, x, y, hold_ms) {
+        return Ok(mode);
+    }
     let dur = hold_ms.clamp(400, 5000);
     let Ok(caps) = detect_touch_device(serial) else {
         adb::adb_swipe(serial, x, y, x, y, dur)?;

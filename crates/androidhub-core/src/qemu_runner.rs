@@ -177,17 +177,22 @@ pub fn get_or_create_luks_passphrase(conn: &Connection) -> Result<String, String
             return Ok(existing);
         }
     }
-    if let Some(fallback) = db::get_setting(conn, "luks_overlay_fallback") {
-        if !fallback.trim().is_empty() {
-            let _ = credentials::save_luks_secret("overlay", &fallback);
-            return Ok(fallback);
+    if let Some(fallback_raw) = db::get_setting(conn, "luks_overlay_fallback") {
+        if !fallback_raw.trim().is_empty() {
+            let decoded = credentials::dpapi_decrypt_string(&fallback_raw).unwrap_or(fallback_raw);
+            if !decoded.trim().is_empty() {
+                let _ = credentials::save_luks_secret("overlay", &decoded);
+                return Ok(decoded);
+            }
         }
     }
     let mut rng = rand::rng();
     let bytes: [u8; 32] = rng.random();
     let pass: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     if credentials::save_luks_secret("overlay", &pass).is_err() {
-        let _ = db::set_setting(conn, "luks_overlay_fallback", &pass);
+        if let Ok(enc) = credentials::dpapi_encrypt_string(&pass) {
+            let _ = db::set_setting(conn, "luks_overlay_fallback", &enc);
+        }
     }
     let _ = db::set_setting(conn, "luks_key_storage", "Windows Credential Manager (org.androidhub.luks/overlay)");
     Ok(pass)
@@ -620,6 +625,11 @@ pub fn build_qemu_launch_args_with_luks(
     )
 }
 
+/// Deterministic localhost QMP monitor port paired with a QEMU-Redroid ADB port (`6300..6499` -> `44000..44199`).
+pub fn default_qmp_port_for_adb(adb_port: u16) -> u16 {
+    44000u16.saturating_add(adb_port.saturating_sub(6300))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_qemu_launch_args_full(
     pack_dir: &Path,
@@ -647,6 +657,7 @@ pub fn build_qemu_launch_args_full(
 
     let boot_log = phone_dir.join("boot.log").to_string_lossy().to_string();
     let clamped_mono = mono_offset_secs.min(uptime_offset_secs);
+    let qmp_port = default_qmp_port_for_adb(adb_port);
 
     let mut args = vec![
         "-M".into(), "q35,i8042=off".into(),
@@ -682,9 +693,11 @@ pub fn build_qemu_launch_args_full(
         "-device".into(), format!("virtio-net-pci,netdev=n0,mac={mac}"),
         "-vga".into(), "none".into(),
         "-device".into(), format!("virtio-gpu-pci,xres={w},yres={h}"),
-        "-device".into(), "virtio-multitouch-pci".into(),
+        "-device".into(), "virtio-tablet-pci,id=ah_tablet".into(),
+        "-device".into(), "virtio-multitouch-pci,id=ah_mt".into(),
         "-device".into(), "virtio-keyboard-pci".into(),
         "-device".into(), "virtio-rng-pci".into(),
+        "-qmp".into(), format!("tcp:127.0.0.1:{qmp_port},server=on,wait=off"),
         "-display".into(), "none".into(),
         "-serial".into(), format!("file:{boot_log}"),
         "-smbios".into(), format!("type=0,vendor={mfg},version=1.0"),
