@@ -1029,7 +1029,7 @@ pub fn compute_identity_signature(data_root: &Path, phone: &phones::PhoneProfile
     let up = phones::resolve_phone_uptime_profile(data_root, phone);
 
     let payload = format!(
-        "ah-early-v6|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|berberis-0.2.3",
+        "ah-early-v7|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|berberis-0.2.3",
         phone.preset,
         p.model,
         p.fingerprint,
@@ -1042,6 +1042,8 @@ pub fn compute_identity_signature(data_root: &Path, phone: &phones::PhoneProfile
         phone.arm_mode,
         up.boot_epoch_sec,
         GRALLOC_GBM_PATCHED_MD5,
+        GRALLOC_AH_64_MD5,
+        GRALLOC_AH_32_MD5,
     );
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in payload.as_bytes() {
@@ -1291,7 +1293,9 @@ fn apply_identity_with_resetprop(
     lines.push(format!("$RP gsm.operator.numeric '{mcc}{mnc}'"));
     lines.push(format!("$RP gsm.sim.operator.iso-country '{iso}'"));
     lines.push(format!("$RP gsm.operator.iso-country '{iso}'"));
+    let mut ah_gralloc_ready = false;
     if is_redroid {
+        ah_gralloc_ready = sync_gralloc_ah_shim_if_needed(&adb_bin, serial);
         let _ = sync_gralloc_gbm_patch_if_needed(&adb_bin, serial);
     }
     if phone.arm_mode == "x86-only" {
@@ -1383,7 +1387,12 @@ fn apply_identity_with_resetprop(
                 }
             }
         }
-        // Unlock 60 FPS refresh (prevent gpu_config.sh from capping host mode to 30 FPS) & silence noisy gralloc logs
+        // Unlock 60 FPS refresh (prevent gpu_config.sh from capping host mode to 30 FPS),
+        // activate AndroidHub's VirGL YUV->RGBA gralloc0 shim (fixes TikTok Feed & RewardAd YV12 playback),
+        // and silence noisy legacy gralloc logs.
+        if ah_gralloc_ready {
+            lines.push("$RP ro.hardware.gralloc 'ah'".to_string());
+        }
         lines.push("$RP ro.boot.redroid_fps '60'".to_string());
         lines.push("$RP persist.log.tag.GRALLOC-GBM 'S'".to_string());
         lines.push(format!("$RP ro.product.marketname '{}'", p.display_name));
@@ -1733,6 +1742,91 @@ EOF_HAPD\n\
          sleep 1\n\
          cmd wifi connect-network '{ssid}' wpa2 '{pass}' >/dev/null 2>&1 || true\n"
     )
+}
+
+/// Expected MD5 hashes of our open-source VirGL Gralloc0 shim (`runtime/gralloc-shim/gralloc_ah.c`),
+/// which wraps stock `/vendor/lib{64,}/hw/gralloc.cros.so` to:
+/// 1. Fix upstream Linux `virtio-gpu` ioctl 0x45 leaving `strides[0] = 1` in `GET_BUFFER_INFO`.
+/// 2. Back `HAL_PIXEL_FORMAT_YV12` (`0x32315659`), `YCbCr_420_888` (`0x23`), and `NV21` (`0x11`)
+///    with a shared `memfd` YUV planar buffer + SSE2 BT.601 conversion into a hardware VirGL
+///    `RGBA_8888` BO on `unlock()`, avoiding Mesa 24.0.8 virgl multi-plane YUV context faults
+///    and unlocking 60 FPS full-color TikTok Feed & RewardAd playback.
+pub const GRALLOC_AH_64_MD5: &str = "2867daab3a26834e67977acdd2392b7f";
+pub const GRALLOC_AH_32_MD5: &str = "3dc32f9b826de32604e61f6e0e052c07";
+
+/// Locates both 64-bit and 32-bit staged `gralloc.ah.so` binaries under `<vm-pack>/berberis/vendor/`.
+pub fn gralloc_ah_patch_paths(vm_pack_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let vendor = vm_pack_dir.join("berberis").join("vendor");
+    let p64 = vendor.join("lib64").join("hw").join("gralloc.ah.so");
+    let p32 = vendor.join("lib").join("hw").join("gralloc.ah.so");
+    if p64.exists() && p32.exists() {
+        Some((p64, p32))
+    } else {
+        None
+    }
+}
+
+/// Idempotently deploys `/vendor/lib64/hw/gralloc.ah.so` and `/vendor/lib/hw/gralloc.ah.so`
+/// via atomic rename so live processes never hit `SIGBUS`.
+#[allow(clippy::ptr_arg)]
+fn sync_gralloc_ah_shim_if_needed(adb_bin: &PathBuf, serial: &str) -> bool {
+    let check_cmd = format!(
+        "md5sum /vendor/lib64/hw/gralloc.ah.so 2>/dev/null | grep -q '{GRALLOC_AH_64_MD5}' \
+         && md5sum /vendor/lib/hw/gralloc.ah.so 2>/dev/null | grep -q '{GRALLOC_AH_32_MD5}' \
+         && echo OK"
+    );
+    let check = adb::adb_shell_timeout(serial, &[&check_cmd], 8).unwrap_or_default();
+    if check.trim() == "OK" {
+        return true;
+    }
+
+    let pack_dir = PathBuf::from(crate::qemu_runner::inspect_vm_environment().vm_pack_dir);
+    let Some((local64, local32)) = gralloc_ah_patch_paths(&pack_dir) else {
+        return false;
+    };
+
+    let _ = adb::adb_shell_timeout(
+        serial,
+        &["mount -o rw,remount /vendor 2>/dev/null || mount -o rw,remount / 2>/dev/null || true"],
+        8,
+    );
+
+    let mut push64 = adb::hidden_command(adb_bin);
+    push64.args([
+        "-s",
+        serial,
+        "push",
+        &local64.to_string_lossy(),
+        "/vendor/lib64/hw/gralloc.ah.so.new",
+    ]);
+    if adb::run_command_with_timeout(&mut push64, 20).is_err() {
+        return false;
+    }
+
+    let mut push32 = adb::hidden_command(adb_bin);
+    push32.args([
+        "-s",
+        serial,
+        "push",
+        &local32.to_string_lossy(),
+        "/vendor/lib/hw/gralloc.ah.so.new",
+    ]);
+    if adb::run_command_with_timeout(&mut push32, 20).is_err() {
+        return false;
+    }
+
+    let _ = adb::adb_shell_timeout(
+        serial,
+        &[
+            "chmod 0644 /vendor/lib64/hw/gralloc.ah.so.new /vendor/lib/hw/gralloc.ah.so.new \
+             && chown root:root /vendor/lib64/hw/gralloc.ah.so.new /vendor/lib/hw/gralloc.ah.so.new \
+             && mv /vendor/lib64/hw/gralloc.ah.so.new /vendor/lib64/hw/gralloc.ah.so \
+             && mv /vendor/lib/hw/gralloc.ah.so.new /vendor/lib/hw/gralloc.ah.so \
+             && sync",
+        ],
+        10,
+    );
+    true
 }
 
 /// Expected MD5 of the patched `/vendor/lib64/hw/gralloc.gbm.so` that:
@@ -2359,6 +2453,25 @@ mod tests {
 
         let s_rand = build_battery_daemon_script(0);
         assert!(s_rand.contains("INIT_LVL=$((15 +"));
+    }
+
+    #[test]
+    fn gralloc_ah_patch_paths_requires_both_64_and_32_bit_binaries() {
+        let tmp = std::env::temp_dir().join(format!("ah_gralloc_ah_test_{}", uuid::Uuid::new_v4()));
+        assert!(gralloc_ah_patch_paths(&tmp).is_none());
+        let hw64 = tmp.join("berberis").join("vendor").join("lib64").join("hw");
+        let hw32 = tmp.join("berberis").join("vendor").join("lib").join("hw");
+        std::fs::create_dir_all(&hw64).unwrap();
+        std::fs::write(hw64.join("gralloc.ah.so"), b"stub64").unwrap();
+        // Missing 32-bit binary -> must still return None
+        assert!(gralloc_ah_patch_paths(&tmp).is_none());
+        std::fs::create_dir_all(&hw32).unwrap();
+        std::fs::write(hw32.join("gralloc.ah.so"), b"stub32").unwrap();
+        assert_eq!(
+            gralloc_ah_patch_paths(&tmp),
+            Some((hw64.join("gralloc.ah.so"), hw32.join("gralloc.ah.so")))
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
