@@ -648,30 +648,30 @@ pub fn resolve_phone_wifi_macs(phone: &PhoneProfile) -> (String, String, String,
     let (router_oui, ssid) = match phone.country.to_uppercase().as_str() {
         "JP" => {
             if (h_ap & 1) == 0 {
-                ("1c:b1:7f", format!("aterm-{tag6}-g"))
+                ("1c:b1:7f", format!("aterm-{tag6}-a"))
             } else {
-                ("bc:30:d9", format!("Buffalo-G-{tag4}"))
+                ("bc:30:d9", format!("Buffalo-A-{tag4}"))
             }
         }
         "VN" => {
             if (h_ap & 1) == 0 {
-                ("50:c7:bf", format!("VNPT-{tag4}"))
+                ("50:c7:bf", format!("VNPT_5G_{tag4}"))
             } else {
-                ("f4:f2:6d", format!("FPT_Telecom_{tag4}"))
+                ("f4:f2:6d", format!("FPT_Telecom_5G_{tag4}"))
             }
         }
         "US" => {
             if (h_ap & 1) == 0 {
-                ("a4:2b:8c", format!("NETGEAR-{tag4}"))
+                ("a4:2b:8c", format!("NETGEAR-{tag4}-5G"))
             } else {
-                ("04:d4:c4", format!("Xfinity-{tag4}"))
+                ("04:d4:c4", format!("Xfinity-{tag4}-5G"))
             }
         }
         "KR" => ("88:36:6c", format!("KT_GiGA_5G_{tag4}")),
-        "GB" | "UK" => ("a4:2b:8c", format!("BT-Hub6-{tag4}")),
-        "DE" => ("04:d4:c4", format!("FRITZBox-{tag4}")),
-        "SG" => ("50:c7:bf", format!("Singtel-{tag4}")),
-        _ => ("50:c7:bf", format!("TP-Link_{tag4}")),
+        "GB" | "UK" => ("a4:2b:8c", format!("BT-Hub6-{tag4}-5G")),
+        "DE" => ("04:d4:c4", format!("FRITZBox-{tag4}-5G")),
+        "SG" => ("50:c7:bf", format!("Singtel-5G-{tag4}")),
+        _ => ("50:c7:bf", format!("TP-Link_{tag4}_5G")),
     };
     let rb3 = ((h_ap >> 24) & 0xff) as u8;
     let rb4 = ((h_ap >> 32) & 0xff) as u8;

@@ -819,7 +819,7 @@ pub fn compute_identity_signature(data_root: &Path, phone: &phones::PhoneProfile
     let storage_gib = crate::qemu_runner::preset_storage_gib(&phone.preset);
 
     let payload = format!(
-        "ah-early-v15|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|berberis-0.2.3",
+        "ah-early-v16|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|berberis-0.2.3",
         phone.preset,
         p.model,
         p.fingerprint,
@@ -1720,10 +1720,28 @@ pub fn build_battery_daemon_script_ex(
     )
 }
 
-/// Generates a real virtual Wi-Fi AP (`hostapd` on `wlan1` with real router OUI BSSID + `dnsmasq` DHCP + `iptables` NAT to `eth0`)
-/// and connects Android's real `WifiManager` on `wlan0` (`mac80211_hwsim`) using the phone's authentic vendor hardware MAC (`-r none`).
+/// Generates a real 5 GHz Wi-Fi 5 (802.11ac VHT 80 MHz, Channel 36 / 5180 MHz) virtual AP
+/// (`hostapd` on `wlan1` with real router OUI BSSID + `dnsmasq` DHCP + `iptables` NAT to `eth0`,
+/// with automatic 2.4 GHz fallback if `regulatory.db` is unavailable) and connects Android's real
+/// `WifiManager` on `wlan0` (`mac80211_hwsim`) using the phone's authentic vendor hardware MAC (`-r none`).
 pub fn build_redroid_wifi_script(phone: &phones::PhoneProfile) -> String {
     let (wifi_mac, _bt_mac, bssid, ssid) = phones::resolve_phone_wifi_macs(phone);
+    let reg_cc = match phone.country.trim().to_uppercase().as_str() {
+        "UK" => "GB",
+        "JP" => "JP",
+        "VN" => "VN",
+        "US" => "US",
+        "KR" => "KR",
+        "SG" => "SG",
+        "GB" => "GB",
+        "DE" => "DE",
+        "FR" => "FR",
+        "TH" => "TH",
+        "ID" => "ID",
+        "AU" => "AU",
+        "CA" => "CA",
+        _ => "US",
+    };
     let tag: String = phone
         .id
         .chars()
@@ -1738,6 +1756,8 @@ pub fn build_redroid_wifi_script(phone: &phones::PhoneProfile) -> String {
         "#!/system/bin/sh\n\
          [ -x /vendor/bin/hw/hostapd ] || exit 0\n\
          ip link show wlan1 >/dev/null 2>&1 || exit 0\n\
+         # Set country regulatory domain so kernel mac80211_hwsim enables 5 GHz UNII-1 (5180 MHz / 80 MHz VHT)\n\
+         iw reg set {reg_cc} 2>/dev/null || true\n\
          # Ensure wlan0 carries its real vendor OUI factory MAC (never placeholder 02:00:00:00:00:00)\n\
          CUR_MAC=$(cat /sys/class/net/wlan0/address 2>/dev/null | tr 'A-Z' 'a-z')\n\
          if [ \"$CUR_MAC\" != '{wifi_mac}' ]; then\n\
@@ -1755,11 +1775,18 @@ pub fn build_redroid_wifi_script(phone: &phones::PhoneProfile) -> String {
          cat > /data/local/tmp/ah_hostapd.conf << 'EOF_HAPD'\n\
 interface=wlan1\n\
 driver=nl80211\n\
+country_code={reg_cc}\n\
+ieee80211d=1\n\
 bssid={bssid}\n\
 ssid={ssid}\n\
-hw_mode=g\n\
-channel=4\n\
+hw_mode=a\n\
+channel=36\n\
 ieee80211n=1\n\
+ht_capab=[HT40+][SHORT-GI-20][SHORT-GI-40]\n\
+ieee80211ac=1\n\
+vht_oper_chwidth=1\n\
+vht_oper_centr_freq_seg0_idx=42\n\
+vht_capab=[SHORT-GI-80]\n\
 wmm_enabled=1\n\
 auth_algs=1\n\
 wpa=2\n\
@@ -1779,6 +1806,27 @@ EOF_HAPD\n\
          echo 0 > /proc/sys/net/ipv4/conf/wlan1/rp_filter 2>/dev/null || true\n\
          /vendor/bin/hw/hostapd -B /data/local/tmp/ah_hostapd.conf >/data/local/tmp/ah_hostapd.log 2>&1 || true\n\
          sleep 1\n\
+         # Automatic 2.4 GHz fallback only if running an older initrd without regulatory.db\n\
+         if ! iw dev wlan1 info 2>/dev/null | grep -q 'type AP'; then\n\
+           killall hostapd 2>/dev/null || true\n\
+           cat > /data/local/tmp/ah_hostapd.conf << 'EOF_HAPD_2G'\n\
+interface=wlan1\n\
+driver=nl80211\n\
+bssid={bssid}\n\
+ssid={ssid}\n\
+hw_mode=g\n\
+channel=4\n\
+ieee80211n=1\n\
+wmm_enabled=1\n\
+auth_algs=1\n\
+wpa=2\n\
+wpa_passphrase={pass}\n\
+wpa_key_mgmt=WPA-PSK\n\
+rsn_pairwise=CCMP\n\
+EOF_HAPD_2G\n\
+           /vendor/bin/hw/hostapd -B /data/local/tmp/ah_hostapd.conf >/data/local/tmp/ah_hostapd.log 2>&1 || true\n\
+           sleep 1\n\
+         fi\n\
          ip addr replace 192.168.1.1/24 dev wlan1 2>/dev/null || true\n\
          # Feed an open sleeping stdin pipe + --port=0 so AOSP dnsmasq never busy-loops at 100% CPU on /dev/null EOF,\n\
          # and hand out QEMU SLIRP local host DNS (10.0.2.3, <1ms RTT) so TikTok videos & ads resolve instantaneously.\n\
@@ -1791,12 +1839,14 @@ EOF_HAPD\n\
          ip rule add pref 25000 lookup main 2>/dev/null || true\n\
          settings put global wifi_connected_mac_randomization_enabled 0 2>/dev/null || true\n\
          cmd wifi set-wifi-enabled enabled >/dev/null 2>&1 || true\n\
+         cmd wifi force-country-code enabled {reg_cc} >/dev/null 2>&1 || true\n\
          sleep 1\n\
          # Clear stale saved networks that used old SSIDs or randomized MACs so WifiInfo exposes our real vendor MAC\n\
          for nid in $(cmd wifi list-networks 2>/dev/null | awk 'NR>1 && $1 ~ /^[0-9]+$/ {{print $1}}'); do\n\
            cmd wifi forget-network \"$nid\" >/dev/null 2>&1 || true\n\
          done\n\
-         cmd wifi connect-network '{ssid}' wpa2 '{pass}' -r none >/dev/null 2>&1 || true\n"
+         cmd wifi connect-network '{ssid}' wpa2 '{pass}' -r none >/dev/null 2>&1 || true\n\
+         cmd wifi start-scan >/dev/null 2>&1 || true\n"
     )
 }
 
@@ -3066,6 +3116,12 @@ mod tests {
         assert!(w.contains(&format!("bssid={ap_bssid}")));
         assert!(w.contains(&format!("ip link set wlan0 address {wifi_mac}")));
         assert!(w.contains("interface=wlan1"));
+        assert!(w.contains("iw reg set JP"));
+        assert!(w.contains("hw_mode=a"));
+        assert!(w.contains("channel=36"));
+        assert!(w.contains("ieee80211ac=1"));
+        assert!(w.contains("vht_oper_chwidth=1"));
+        assert!(w.contains("cmd wifi force-country-code enabled JP"));
         assert!(w.contains("/vendor/bin/hw/hostapd"));
         assert!(w.contains("/system/bin/dnsmasq"));
         assert!(w.contains("--port=0 --no-daemon"));

@@ -125,6 +125,12 @@ echo "[ah-initrd] Switching root to Android /init $INIT_ARGS"
 exec switch_root /mnt/newroot /init $INIT_ARGS
 EOF_INIT
 chmod +x initrd_root/init
+mkdir -p initrd_root/lib/firmware
+if [ -f "${SCRIPT_DIR}/../net/regdb/regulatory.db" ] && [ -f "${SCRIPT_DIR}/../net/regdb/regulatory.db.p7s" ]; then
+  cp -f "${SCRIPT_DIR}/../net/regdb/regulatory.db" "${SCRIPT_DIR}/../net/regdb/regulatory.db.p7s" initrd_root/lib/firmware/
+elif [ -f /lib/firmware/regulatory.db ] && [ -f /lib/firmware/regulatory.db.p7s ]; then
+  cp -f /lib/firmware/regulatory.db /lib/firmware/regulatory.db.p7s initrd_root/lib/firmware/
+fi
 (cd initrd_root && find . -print0 | cpio --null -ov --format=newc | gzip -9 > "${OUT_DIR}/initrd.img")
 
 echo "[4/6] Exporting open-source Redroid rootfs.img (requires Docker)..."
