@@ -1,4 +1,4 @@
-use crate::{adb, db, phones, proxies, qemu_runner};
+use crate::{adb, db, phone_frame, phones, proxies, qemu_runner, BootProgressInfo};
 use rusqlite::Connection;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -210,18 +210,37 @@ pub fn apply_proxy_live(
 }
 
 pub fn build_scrcpy_args(serial: &str, title: &str, no_audio: bool) -> Vec<String> {
+    build_scrcpy_args_ex(serial, title, no_audio, false)
+}
+
+/// Builds `scrcpy` launch arguments.
+/// - Always uses smooth 60 FPS, 1080p max-size, and 8M bitrate (matching QTV Hub clarity & fluidity).
+/// - When `embedded_real_touch` is true, runs borderless off-screen with `--mouse=disabled` so
+///   `AndroidHubPhoneFrame` embeds it seamlessly and drives real kernel `/dev/uinput` `sec_touchscreen` touch.
+pub fn build_scrcpy_args_ex(
+    serial: &str,
+    title: &str,
+    no_audio: bool,
+    embedded_real_touch: bool,
+) -> Vec<String> {
     let mut args = vec![
         "-s".to_string(),
         serial.to_string(),
-        "--max-size=1024".to_string(),
-        "--max-fps=30".to_string(),
-        "--video-bit-rate=4M".to_string(),
+        "--max-size=1080".to_string(),
+        "--max-fps=60".to_string(),
+        "--video-bit-rate=8M".to_string(),
         "--window-title".to_string(),
         title.to_string(),
         "--window-height".to_string(),
-        "650".to_string(),
+        "660".to_string(),
         "--stay-awake".to_string(),
     ];
+    if embedded_real_touch {
+        args.push("--mouse=disabled".to_string());
+        args.push("--window-borderless".to_string());
+        args.push("--window-x=-32000".to_string());
+        args.push("--window-y=-32000".to_string());
+    }
     if no_audio {
         args.push("--no-audio".to_string());
     } else {
@@ -341,289 +360,6 @@ fn style_phone_window_dark_async(
     }
 }
 
-/// Opens an instant dark phone frame while a virtual phone boots (matching QTV Hub's
-/// `phone-frame.exe --loading` UX) and closes automatically once `scrcpy` takes over.
-#[cfg(windows)]
-fn spawn_boot_loading_splash(
-    phone_name: String,
-    close_flag: Arc<AtomicBool>,
-    cancel: Arc<AtomicBool>,
-    anchor_out: Arc<Mutex<Option<(i32, i32)>>>,
-) {
-    use std::sync::OnceLock;
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
-    use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-        InvalidateRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_WORDBREAK,
-        FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, HGDIOBJ,
-        PAINTSTRUCT, TRANSPARENT,
-    };
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
-        GetWindowRect, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassW,
-        SetWindowLongPtrW, SetTimer, ShowWindow, SystemParametersInfoW, TranslateMessage,
-        GWLP_USERDATA, IDC_ARROW, MSG, PM_REMOVE, SPI_GETWORKAREA,
-        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-        WM_MOVE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED,
-        WS_SYSMENU, WS_VISIBLE,
-    };
-
-    struct SplashState {
-        name: String,
-        started: std::time::Instant,
-        anchor_out: Arc<Mutex<Option<(i32, i32)>>>,
-    }
-
-    fn to_wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-
-    unsafe extern "system" fn wnd_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SplashState;
-        match msg {
-            WM_ERASEBKGND => LRESULT(1),
-            WM_TIMER => {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-                LRESULT(0)
-            }
-            WM_MOVE => {
-                if !ptr.is_null() {
-                    let st = &*ptr;
-                    let mut rc = RECT::default();
-                    if GetWindowRect(hwnd, &mut rc).is_ok() {
-                        if let Ok(mut guard) = st.anchor_out.lock() {
-                            *guard = Some((rc.left, rc.top));
-                        }
-                    }
-                }
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-            WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
-                let hdc = BeginPaint(hwnd, &mut ps);
-                let bg = CreateSolidBrush(COLORREF(0x00161311)); // deep dark #111316
-                let _ = FillRect(hdc, &ps.rcPaint, bg);
-                let _ = DeleteObject(HGDIOBJ(bg.0));
-                let _ = SetBkMode(hdc, TRANSPARENT);
-
-                let (name, elapsed) = if !ptr.is_null() {
-                    let st = &*ptr;
-                    (st.name.as_str(), st.started.elapsed().as_secs())
-                } else {
-                    ("AndroidHub", 0)
-                };
-                let dots = match elapsed % 4 {
-                    0 => "",
-                    1 => ".",
-                    2 => "..",
-                    _ => "...",
-                };
-
-                let font_name = to_wide("Segoe UI");
-                let hfont_title = CreateFontW(
-                    -22,
-                    0,
-                    0,
-                    0,
-                    600,
-                    0,
-                    0,
-                    0,
-                    FONT_CHARSET(1),
-                    FONT_OUTPUT_PRECISION(0),
-                    FONT_CLIP_PRECISION(0),
-                    FONT_QUALITY(5),
-                    0,
-                    PCWSTR(font_name.as_ptr()),
-                );
-                let hfont_sub = CreateFontW(
-                    -15,
-                    0,
-                    0,
-                    0,
-                    400,
-                    0,
-                    0,
-                    0,
-                    FONT_CHARSET(1),
-                    FONT_OUTPUT_PRECISION(0),
-                    FONT_CLIP_PRECISION(0),
-                    FONT_QUALITY(5),
-                    0,
-                    PCWSTR(font_name.as_ptr()),
-                );
-
-                let old = SelectObject(hdc, HGDIOBJ(hfont_title.0));
-                SetTextColor(hdc, COLORREF(0x00F4F4F5));
-                let mut r_title = RECT {
-                    left: 20,
-                    top: 255,
-                    right: 300,
-                    bottom: 305,
-                };
-                let mut title_u16: Vec<u16> = name.encode_utf16().collect();
-                DrawTextW(hdc, &mut title_u16, &mut r_title, DT_CENTER | DT_WORDBREAK);
-
-                SelectObject(hdc, HGDIOBJ(hfont_sub.0));
-                SetTextColor(hdc, COLORREF(0x00A1A1AA));
-                let mut r_sub = RECT {
-                    left: 20,
-                    top: 305,
-                    right: 300,
-                    bottom: 380,
-                };
-                let sub = format!("Đang khởi động máy ảo{dots}\n{elapsed}s");
-                let mut sub_u16: Vec<u16> = sub.encode_utf16().collect();
-                DrawTextW(hdc, &mut sub_u16, &mut r_sub, DT_CENTER | DT_WORDBREAK);
-
-                SelectObject(hdc, old);
-                let _ = DeleteObject(HGDIOBJ(hfont_title.0));
-                let _ = DeleteObject(HGDIOBJ(hfont_sub.0));
-                let _ = EndPaint(hwnd, &ps);
-                LRESULT(0)
-            }
-            WM_CLOSE => {
-                let _ = DestroyWindow(hwnd);
-                LRESULT(0)
-            }
-            WM_DESTROY => {
-                PostQuitMessage(0);
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-        }
-    }
-
-    static REG: OnceLock<()> = OnceLock::new();
-
-    std::thread::spawn(move || unsafe {
-        let Ok(hmod) = GetModuleHandleW(None) else {
-            return;
-        };
-        let hinst: HINSTANCE = hmod.into();
-        let class_w = to_wide("AndroidHubBootSplash");
-        REG.get_or_init(|| {
-            let wc = WNDCLASSW {
-                lpfnWndProc: Some(wnd_proc),
-                hInstance: hinst,
-                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                lpszClassName: PCWSTR(class_w.as_ptr()),
-                ..Default::default()
-            };
-            let _ = RegisterClassW(&wc);
-        });
-
-        let w = 326i32;
-        let h = 688i32;
-        let mut work = RECT::default();
-        let (x, y) = if SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some(&mut work as *mut RECT as *mut _),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-        .is_ok()
-        {
-            (
-                work.right - w - 48,
-                work.top + ((work.bottom - work.top - h).max(20)) / 2,
-            )
-        } else {
-            (120, 80)
-        };
-
-        let title_w = to_wide(&format!("{phone_name} • Đang khởi động..."));
-        let Ok(hwnd) = CreateWindowExW(
-            Default::default(),
-            PCWSTR(class_w.as_ptr()),
-            PCWSTR(title_w.as_ptr()),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
-            x,
-            y,
-            w,
-            h,
-            None,
-            None,
-            Some(hinst),
-            None,
-        ) else {
-            return;
-        };
-
-        let state = Box::new(SplashState {
-            name: phone_name,
-            started: std::time::Instant::now(),
-            anchor_out: anchor_out.clone(),
-        });
-        let state_ptr = Box::into_raw(state);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-        if let Ok(mut guard) = anchor_out.lock() {
-            *guard = Some((x, y));
-        }
-
-        let dark: i32 = 1;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWINDOWATTRIBUTE(20),
-            &dark as *const i32 as *const _,
-            std::mem::size_of::<i32>() as u32,
-        );
-        let caption_bg: u32 = 0x00202020;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWINDOWATTRIBUTE(35),
-            &caption_bg as *const u32 as *const _,
-            std::mem::size_of::<u32>() as u32,
-        );
-        let caption_fg: u32 = 0x00E4E4E7;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWINDOWATTRIBUTE(36),
-            &caption_fg as *const u32 as *const _,
-            std::mem::size_of::<u32>() as u32,
-        );
-
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetTimer(Some(hwnd), 1, 500, None);
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
-        let mut msg = MSG::default();
-        loop {
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
-                    let _ = Box::from_raw(state_ptr);
-                    return;
-                }
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            if close_flag.load(Ordering::SeqCst)
-                || cancel.load(Ordering::SeqCst)
-                || std::time::Instant::now() >= deadline
-            {
-                let _ = DestroyWindow(hwnd);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(40));
-        }
-    });
-}
-
-#[cfg(not(windows))]
-fn spawn_boot_loading_splash(
-    _phone_name: String,
-    _close_flag: Arc<AtomicBool>,
-    _cancel: Arc<AtomicBool>,
-    _anchor_out: Arc<Mutex<Option<(i32, i32)>>>,
-) {}
-
 fn spawn_scrcpy_once(scrcpy: &Path, args: &[String]) -> Result<(u32, Option<String>), String> {
     use std::fs::File;
     use std::process::Stdio;
@@ -685,6 +421,15 @@ pub fn launch_scrcpy_window(serial: &str, title: &str) -> Result<u32, String> {
 }
 
 pub fn launch_scrcpy_window_opts(serial: &str, title: &str, no_audio: bool) -> Result<u32, String> {
+    launch_scrcpy_window_ex(serial, title, no_audio, false)
+}
+
+pub fn launch_scrcpy_window_ex(
+    serial: &str,
+    title: &str,
+    no_audio: bool,
+    embedded_real_touch: bool,
+) -> Result<u32, String> {
     let vm_env = qemu_runner::inspect_vm_environment();
     let scrcpy = if vm_env.scrcpy_ready {
         PathBuf::from(vm_env.scrcpy_path)
@@ -692,14 +437,14 @@ pub fn launch_scrcpy_window_opts(serial: &str, title: &str, no_audio: bool) -> R
         return Err("Chưa tìm thấy scrcpy.exe trong L:\\AndroidHubData\\bin".to_string());
     };
 
-    let primary_args = build_scrcpy_args(serial, title, no_audio);
+    let primary_args = build_scrcpy_args_ex(serial, title, no_audio, embedded_real_touch);
     let (pid, early_err) = spawn_scrcpy_once(&scrcpy, &primary_args)?;
     if early_err.is_none() && pid > 0 {
         return Ok(pid);
     }
     if !no_audio {
         // Automatic fallback to --no-audio (e.g. Android < 11 or audio HAL error)
-        let fallback_args = build_scrcpy_args(serial, title, true);
+        let fallback_args = build_scrcpy_args_ex(serial, title, true, embedded_real_touch);
         let (fb_pid, fb_err) = spawn_scrcpy_once(&scrcpy, &fallback_args)?;
         if fb_err.is_none() && fb_pid > 0 {
             return Ok(fb_pid);
@@ -726,6 +471,35 @@ pub fn launch_scrcpy_for_phone_opts(
     title: &str,
     no_audio: bool,
 ) -> Result<u32, String> {
+    if let Some(tp) = phone_frame::touch_port_from_serial(serial) {
+        if phone_frame::probe_touch_port(tp) {
+            if let Some(old_pid) = running_viewers.lock().unwrap().remove(phone_id) {
+                adb::kill_pid(old_pid);
+            }
+            let display_name = title.trim_end_matches(" ✓").to_string();
+            let ready_title = if title.contains('✓') {
+                title.to_string()
+            } else {
+                format!("{display_name} ✓")
+            };
+            let frame = phone_frame::spawn_phone_frame(
+                display_name,
+                "Cảm ứng thật 60 FPS".to_string(),
+                Arc::new(AtomicBool::new(false)),
+            );
+            frame.update_progress(92, "Đang kết nối màn hình 60 FPS...");
+            let pid = match launch_scrcpy_window_ex(serial, &ready_title, no_audio, true) {
+                Ok(p) => p,
+                Err(e) => {
+                    frame.close();
+                    return Err(e);
+                }
+            };
+            running_viewers.lock().unwrap().insert(phone_id.to_string(), pid);
+            frame.attach_scrcpy(pid, Some(tp), &ready_title);
+            return Ok(pid);
+        }
+    }
     launch_scrcpy_for_phone_styled(running_viewers, phone_id, serial, title, no_audio, None, None)
 }
 
@@ -1029,7 +803,7 @@ pub fn compute_identity_signature(data_root: &Path, phone: &phones::PhoneProfile
     let up = phones::resolve_phone_uptime_profile(data_root, phone);
 
     let payload = format!(
-        "ah-early-v7|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|berberis-0.2.3",
+        "ah-early-v8|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|berberis-0.2.3",
         phone.preset,
         p.model,
         p.fingerprint,
@@ -1044,6 +818,7 @@ pub fn compute_identity_signature(data_root: &Path, phone: &phones::PhoneProfile
         GRALLOC_GBM_PATCHED_MD5,
         GRALLOC_AH_64_MD5,
         GRALLOC_AH_32_MD5,
+        AH_TOUCHD_MD5,
     );
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in payload.as_bytes() {
@@ -1060,6 +835,7 @@ pub fn build_early_boot_rc() -> &'static str {
     r#"on post-fs-data
     exec - root root -- /system/bin/sh /vendor/bin/ah_early_boot.sh
     setprop service.adb.root 1
+    start ah_touchd
 
 on property:init.svc.console=running
     stop console
@@ -1069,6 +845,11 @@ on property:init.svc.vendor.bluetooth-1-1=running
 
 on property:init.svc.vendor.bluetooth-1-1=restarting
     stop vendor.bluetooth-1-1
+
+service ah_touchd /vendor/bin/ah-touchd
+    user root
+    group root input
+    disabled
 
 service ah_post_boot /system/bin/sh /vendor/bin/ah_post_boot_root.sh
     user root
@@ -1294,9 +1075,16 @@ fn apply_identity_with_resetprop(
     lines.push(format!("$RP gsm.sim.operator.iso-country '{iso}'"));
     lines.push(format!("$RP gsm.operator.iso-country '{iso}'"));
     let mut ah_gralloc_ready = false;
+    let mut ah_touchd_ready = false;
+    let mut prev_gralloc = String::new();
     if is_redroid {
+        prev_gralloc = adb::adb_shell_timeout(serial, &["getprop", "ro.hardware.gralloc"], 5)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         ah_gralloc_ready = sync_gralloc_ah_shim_if_needed(&adb_bin, serial);
         let _ = sync_gralloc_gbm_patch_if_needed(&adb_bin, serial);
+        ah_touchd_ready = sync_ah_touchd_if_needed(&adb_bin, serial);
     }
     if phone.arm_mode == "x86-only" {
         lines.push("$RP ro.enable.native.bridge.exec '0'".to_string());
@@ -1468,6 +1256,15 @@ fn apply_identity_with_resetprop(
             ],
             20,
         )?;
+        if ah_touchd_ready {
+            let _ = adb::adb_shell_timeout(
+                serial,
+                &[
+                    "pidof ah-touchd >/dev/null 2>&1 || nohup /vendor/bin/ah-touchd </dev/null >/data/local/tmp/ah_touchd.log 2>&1 &",
+                ],
+                6,
+            );
+        }
     } else {
         let mut push_sh = adb::hidden_command(&adb_bin);
         push_sh.args([
@@ -1487,8 +1284,21 @@ fn apply_identity_with_resetprop(
         let _ = adb::run_command_with_timeout(&mut phone_cmd, 8);
     }
 
-    // Soft-restart zygote once so Build.MODEL / Build.BRAND / Build.MANUFACTURER propagate to Java apps
-    adb::adb_shell_timeout(serial, &["setprop", "ctl.restart", "zygote"], 10)?;
+    // Critical first-boot fix: when ro.hardware.gralloc switches live from `gbm` -> `ah`,
+    // vendor.gralloc-2-0, vendor.hwcomposer-2-1, surfaceflinger, and zygote MUST restart together
+    // in dependency order so allocator & apps share identical gralloc0 handle ABI (zero black-screen hang!).
+    if is_redroid && ah_gralloc_ready && prev_gralloc != "ah" {
+        adb::adb_shell_timeout(
+            serial,
+            &[
+                "stop zygote; stop zygote_secondary; stop surfaceflinger; stop vendor.hwcomposer-2-1; stop vendor.gralloc-2-0; sleep 0.6; start vendor.gralloc-2-0; sleep 0.6; start vendor.hwcomposer-2-1; sleep 0.6; start surfaceflinger; sleep 0.6; start zygote; start zygote_secondary",
+            ],
+            20,
+        )?;
+    } else {
+        // Soft-restart zygote once so Build.MODEL / Build.BRAND / Build.MANUFACTURER propagate to Java apps
+        adb::adb_shell_timeout(serial, &["setprop", "ctl.restart", "zygote"], 10)?;
+    }
     Ok(true)
 }
 
@@ -1754,6 +1564,69 @@ EOF_HAPD\n\
 pub const GRALLOC_AH_64_MD5: &str = "2867daab3a26834e67977acdd2392b7f";
 pub const GRALLOC_AH_32_MD5: &str = "3dc32f9b826de32604e61f6e0e052c07";
 
+/// Expected MD5 hash of AndroidHub's open-source kernel `/dev/uinput` touchscreen daemon (`runtime/touch/ah_touchd.c`),
+/// which registers `sec_touchscreen` / `fts_ts` (`INPUT_PROP_DIRECT`, `ABS_MT_PRESSURE`, `ABS_MT_TOUCH_MAJOR/MINOR`)
+/// and streams live finger gestures over QEMU virtio-serial port `ah.touch`.
+pub const AH_TOUCHD_MD5: &str = "8d6d81dd6373bc81cc3fcbc194b876f8";
+
+/// Locates staged `ah-touchd` binary under `<vm-pack>/berberis/vendor/bin/ah-touchd`.
+pub fn ah_touchd_pack_path(vm_pack_dir: &Path) -> Option<PathBuf> {
+    let p = vm_pack_dir
+        .join("berberis")
+        .join("vendor")
+        .join("bin")
+        .join("ah-touchd");
+    if p.exists() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+/// Idempotently deploys `/vendor/bin/ah-touchd` via atomic rename.
+#[allow(clippy::ptr_arg)]
+fn sync_ah_touchd_if_needed(adb_bin: &PathBuf, serial: &str) -> bool {
+    let check_cmd = format!(
+        "md5sum /vendor/bin/ah-touchd 2>/dev/null | grep -q '{AH_TOUCHD_MD5}' && [ -x /vendor/bin/ah-touchd ] && echo OK"
+    );
+    let check = adb::adb_shell_timeout(serial, &[&check_cmd], 8).unwrap_or_default();
+    if check.trim() == "OK" {
+        return true;
+    }
+
+    let pack_dir = PathBuf::from(crate::qemu_runner::inspect_vm_environment().vm_pack_dir);
+    let Some(local_bin) = ah_touchd_pack_path(&pack_dir) else {
+        return false;
+    };
+
+    let _ = adb::adb_shell_timeout(
+        serial,
+        &["mount -o rw,remount /vendor 2>/dev/null || mount -o rw,remount / 2>/dev/null || true"],
+        8,
+    );
+
+    let mut push = adb::hidden_command(adb_bin);
+    push.args([
+        "-s",
+        serial,
+        "push",
+        &local_bin.to_string_lossy(),
+        "/vendor/bin/ah-touchd.new",
+    ]);
+    if adb::run_command_with_timeout(&mut push, 15).is_err() {
+        return false;
+    }
+
+    let _ = adb::adb_shell_timeout(
+        serial,
+        &[
+            "chmod 0755 /vendor/bin/ah-touchd.new && chown root:root /vendor/bin/ah-touchd.new && killall ah-touchd 2>/dev/null || true; mv /vendor/bin/ah-touchd.new /vendor/bin/ah-touchd && sync",
+        ],
+        10,
+    );
+    true
+}
+
 /// Locates both 64-bit and 32-bit staged `gralloc.ah.so` binaries under `<vm-pack>/berberis/vendor/`.
 pub fn gralloc_ah_patch_paths(vm_pack_dir: &Path) -> Option<(PathBuf, PathBuf)> {
     let vendor = vm_pack_dir.join("berberis").join("vendor");
@@ -1890,7 +1763,7 @@ fn sync_gralloc_gbm_patch_if_needed(adb_bin: &PathBuf, serial: &str) -> bool {
     let _ = adb::adb_shell_timeout(
         serial,
         &[
-            "chmod 0644 /vendor/lib64/hw/gralloc.gbm.so && chown root:root /vendor/lib64/hw/gralloc.gbm.so && sync && setprop ctl.restart vendor.gralloc-2-0",
+            "chmod 0644 /vendor/lib64/hw/gralloc.gbm.so && chown root:root /vendor/lib64/hw/gralloc.gbm.so && sync",
         ],
         10,
     );
@@ -2140,64 +2013,189 @@ EOF_AH_WIFI_OUTER\n\
     )
 }
 
+/// Estimates real kernel/init boot progress (4%..46%) from QEMU `boot.log` milestones before ADB answers.
+fn estimate_qemu_bootlog_progress(boot_log_path: &Path, elapsed_secs: u64) -> (u8, &'static str) {
+    let text = std::fs::read_to_string(boot_log_path).unwrap_or_default();
+    if text.contains("adbd") || text.contains("SELinux: Loaded service context") {
+        let pct = (34 + (elapsed_secs / 2).min(12)) as u8;
+        return (pct.min(46), "Đang khởi chạy dịch vụ Android...");
+    }
+    if text.contains("init second stage") || text.contains("init first stage") {
+        let pct = (22 + (elapsed_secs / 2).min(10)) as u8;
+        return (pct.min(32), "Đang nạp hệ điều hành Android...");
+    }
+    if text.contains("Unpacking initramfs") || text.len() > 2048 {
+        let pct = (12 + (elapsed_secs / 2).min(8)) as u8;
+        return (pct.min(20), "Đang khởi động nhân Linux...");
+    }
+    let pct = (4 + elapsed_secs.min(6)) as u8;
+    (pct.min(10), "Đang khởi tạo máy ảo QEMU...")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_boot_provisioner(
     data_root: PathBuf,
     db_arc: Arc<Mutex<Connection>>,
     running_viewers: Arc<Mutex<HashMap<String, u32>>>,
+    boot_progress: Arc<Mutex<HashMap<String, BootProgressInfo>>>,
     phone: phones::PhoneProfile,
     local_proxy_port: Option<u16>,
     open_scrcpy: bool,
     cancel: Arc<AtomicBool>,
 ) {
     tokio::spawn(async move {
-        let splash_close = Arc::new(AtomicBool::new(false));
-        let splash_anchor: Arc<Mutex<Option<(i32, i32)>>> = Arc::new(Mutex::new(None));
-        if open_scrcpy {
-            spawn_boot_loading_splash(
+        let started = std::time::Instant::now();
+        let preset_meta = get_preset_props(&phone.preset);
+        let frame_handle = if open_scrcpy {
+            Some(phone_frame::spawn_phone_frame(
                 phone.name.clone(),
-                splash_close.clone(),
+                preset_meta.display_name.to_string(),
                 cancel.clone(),
-                splash_anchor.clone(),
-            );
-        }
+            ))
+        } else {
+            None
+        };
+
+        let report_progress = {
+            let bp = boot_progress.clone();
+            let pid = phone.id.clone();
+            let fh = frame_handle.clone();
+            move |pct: u8, stage: &str| {
+                let clamped = pct.min(100);
+                let elapsed = started.elapsed().as_secs();
+                if let Ok(mut map) = bp.lock() {
+                    map.insert(
+                        pid.clone(),
+                        BootProgressInfo {
+                            percent: clamped,
+                            stage: stage.to_string(),
+                            elapsed_secs: elapsed,
+                        },
+                    );
+                }
+                if let Some(ref f) = fh {
+                    f.update_progress(clamped, stage);
+                }
+            }
+        };
+
+        let finish_cleanup = |bp: &Arc<Mutex<HashMap<String, BootProgressInfo>>>, id: &str| {
+            if let Ok(mut map) = bp.lock() {
+                map.remove(id);
+            }
+        };
+
+        report_progress(4, "Đang khởi tạo máy ảo QEMU...");
+
+        let boot_log_path = qemu_runner::preferred_vm_pack_dir()
+            .join("phones")
+            .join(&phone.id)
+            .join("boot.log");
 
         let mut online_serial = None;
-        for _ in 0..360 {
+        let mut adb_seen_at: Option<std::time::Instant> = None;
+        let mut last_pct: u8 = 4;
+
+        for _tick in 0..360u32 {
             if cancel.load(Ordering::SeqCst) {
-                splash_close.store(true, Ordering::SeqCst);
+                if let Some(ref f) = frame_handle {
+                    f.close();
+                }
+                finish_cleanup(&boot_progress, &phone.id);
                 return;
             }
             let rt = phone.runtime.clone();
             let stored = phone.adb_serial.clone();
             let poll = tokio::task::spawn_blocking(move || {
                 let s = adb::resolve_online_serial(&rt, &stored).ok()?;
-                let booted = adb::adb_shell_timeout(&s, &["getprop", "sys.boot_completed"], 4).ok()?;
-                if booted.trim() == "1" {
-                    Some(s)
-                } else {
-                    None
-                }
+                let booted = adb::adb_shell_timeout(&s, &["getprop", "sys.boot_completed"], 4)
+                    .unwrap_or_default();
+                Some((s, booted.trim() == "1"))
             })
             .await
             .ok()
             .flatten();
 
-            if let Some(s) = poll {
-                online_serial = Some(s);
-                break;
+            match poll {
+                Some((s, true)) => {
+                    online_serial = Some(s);
+                    report_progress(72, "Hệ điều hành đã sẵn sàng, đang kiểm tra cấu hình...");
+                    break;
+                }
+                Some((_s, false)) => {
+                    let first_seen = *adb_seen_at.get_or_insert_with(std::time::Instant::now);
+                    let secs_in_android = first_seen.elapsed().as_secs();
+                    // Smooth wall-clock progression from 50% -> 70% while Android services start
+                    let target = (50u64 + ((secs_in_android * 20) / 24).min(20)) as u8;
+                    if target > last_pct {
+                        last_pct = target;
+                    }
+                    report_progress(last_pct, "Đang hoàn tất khởi động dịch vụ Android...");
+                }
+                None => {
+                    if adb_seen_at.is_none() {
+                        let (est_pct, est_stage) = if phone.runtime == "qemu-redroid" {
+                            estimate_qemu_bootlog_progress(&boot_log_path, started.elapsed().as_secs())
+                        } else {
+                            let p = (8 + (started.elapsed().as_secs() * 2).min(38)) as u8;
+                            (p.min(46), "Đang khởi động trình giả lập AVD...")
+                        };
+                        if est_pct > last_pct {
+                            last_pct = est_pct;
+                        }
+                        report_progress(last_pct, est_stage);
+                    }
+                }
             }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
 
         if cancel.load(Ordering::SeqCst) {
-            splash_close.store(true, Ordering::SeqCst);
+            if let Some(ref f) = frame_handle {
+                f.close();
+            }
+            finish_cleanup(&boot_progress, &phone.id);
             return;
         }
         let Some(serial) = online_serial else {
-            splash_close.store(true, Ordering::SeqCst);
+            if let Some(ref f) = frame_handle {
+                f.close();
+            }
+            finish_cleanup(&boot_progress, &phone.id);
             return;
         };
+
+        report_progress(74, "Đang cấu hình thiết bị, cảm ứng thật & tăng tốc đồ họa...");
+
+        // Smoothly creep 74% -> 81% while first-boot binary sync runs (aborted immediately on fast path)
+        let apply_done = Arc::new(AtomicBool::new(false));
+        let apply_done_c = apply_done.clone();
+        let bp_c = boot_progress.clone();
+        let pid_c = phone.id.clone();
+        let fh_c = frame_handle.clone();
+        tokio::spawn(async move {
+            for p in 75u8..=81u8 {
+                tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+                if apply_done_c.load(Ordering::SeqCst) {
+                    return;
+                }
+                let elapsed = started.elapsed().as_secs();
+                let st = "Đang cấu hình thiết bị, cảm ứng thật & tăng tốc đồ họa...";
+                if let Ok(mut map) = bp_c.lock() {
+                    map.insert(
+                        pid_c.clone(),
+                        BootProgressInfo {
+                            percent: p,
+                            stage: st.to_string(),
+                            elapsed_secs: elapsed,
+                        },
+                    );
+                }
+                if let Some(ref f) = fh_c {
+                    f.update_progress(p, st);
+                }
+            }
+        });
 
         let dr = data_root.clone();
         let s_clone = serial.clone();
@@ -2207,45 +2205,77 @@ pub fn spawn_boot_provisioner(
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
+        apply_done.store(true, Ordering::SeqCst);
 
         if cancel.load(Ordering::SeqCst) {
+            if let Some(ref f) = frame_handle {
+                f.close();
+            }
+            finish_cleanup(&boot_progress, &phone.id);
             return;
         }
 
         let did_zygote_restart = matches!(apply_res, Ok(true));
         match apply_res {
             Ok(true) => {
-                // Only hit on first boot or identity change: wait for zygote restart to finish
+                // Only hit on first boot or identity change: wait for graphics stack + launcher3/systemui to stabilize!
+                report_progress(82, "Lần đầu khởi tạo: đang khởi động lại giao diện & đồ họa...");
                 for _ in 0..4 {
                     if cancel.load(Ordering::SeqCst) {
+                        if let Some(ref f) = frame_handle {
+                            f.close();
+                        }
+                        finish_cleanup(&boot_progress, &phone.id);
                         return;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
-                for _ in 0..50 {
+                let mut stable_streak = 0u8;
+                let mut last_pair = String::new();
+                for step in 0..60u8 {
                     if cancel.load(Ordering::SeqCst) {
+                        if let Some(ref f) = frame_handle {
+                            f.close();
+                        }
+                        finish_cleanup(&boot_progress, &phone.id);
                         return;
                     }
                     let s2 = serial.clone();
-                    let ready = tokio::task::spawn_blocking(move || {
-                        let ui = adb::adb_shell_timeout(
-                            &s2,
-                            &["pidof", "com.android.launcher3", "com.android.systemui", "com.android.phone"],
-                            4,
-                        )
-                        .unwrap_or_default();
-                        !ui.trim().is_empty()
+                    let pair = tokio::task::spawn_blocking(move || {
+                        let l = adb::adb_shell_timeout(&s2, &["pidof", "com.android.launcher3"], 4)
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                        let u = adb::adb_shell_timeout(&s2, &["pidof", "com.android.systemui"], 4)
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                        (l, u)
                     })
                     .await
-                    .unwrap_or(false);
-                    if ready {
-                        break;
+                    .unwrap_or_default();
+                    let pct = (82 + (step / 4).min(8)).min(90);
+                    report_progress(pct, "Đang chờ màn hình chính ổn định...");
+                    if !pair.0.is_empty() && !pair.1.is_empty() {
+                        let cur = format!("{}:{}", pair.0, pair.1);
+                        if cur == last_pair {
+                            stable_streak += 1;
+                            if stable_streak >= 2 {
+                                break;
+                            }
+                        } else {
+                            last_pair = cur;
+                            stable_streak = 1;
+                        }
+                    } else {
+                        stable_streak = 0;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
-            Ok(false) => {}
+            Ok(false) => {
+                report_progress(88, "Cấu hình chuẩn — đang kích hoạt màn hình 60 FPS...");
+            }
             Err(err) => {
                 if let Ok(conn) = db_arc.lock() {
                     db::log_event(
@@ -2259,10 +2289,16 @@ pub fn spawn_boot_provisioner(
         }
 
         if cancel.load(Ordering::SeqCst) {
+            if let Some(ref f) = frame_handle {
+                f.close();
+            }
+            finish_cleanup(&boot_progress, &phone.id);
             return;
         }
 
-        // Run post-boot provisioning and scrcpy window launch in parallel so the phone screen
+        report_progress(93, "Đang bật cảm ứng thật & kết nối màn hình...");
+
+        // Run post-boot provisioning and 60 FPS viewer launch in parallel so the phone screen
         // appears immediately after sys.boot_completed=1 (matching QTV Hub's sub-30s boot UX).
         let dr2 = data_root.clone();
         let s3 = serial.clone();
@@ -2278,6 +2314,14 @@ pub fn spawn_boot_provisioner(
                         10,
                     );
                 }
+                // Ensure ah-touchd is running on fast-path boots as well
+                let _ = adb::adb_shell_timeout(
+                    &s3,
+                    &[
+                        "[ -x /vendor/bin/ah-touchd ] && (pidof ah-touchd >/dev/null 2>&1 || nohup /vendor/bin/ah-touchd </dev/null >/data/local/tmp/ah_touchd.log 2>&1 &)",
+                    ],
+                    6,
+                );
                 // On fast-path boots, Android init already launched /vendor/bin/ah_post_boot_root.sh as root
                 // on property:sys.boot_completed=1! Only dynamic per-session proxy needs to be applied via ADB.
                 if let Some(port) = local_proxy_port {
@@ -2340,16 +2384,64 @@ pub fn spawn_boot_provisioner(
             let pid_s = phone.id.clone();
             let ser_s = serial.clone();
             let muted = phone.muted;
-            let anchor = *splash_anchor.lock().unwrap();
-            let close_fl = splash_close.clone();
+            let is_redroid = phone.runtime == "qemu-redroid";
+            let fh = frame_handle.clone();
             let scrcpy_res = tokio::task::spawn_blocking(move || {
-                launch_scrcpy_for_phone_styled(&rv, &pid_s, &ser_s, &title, muted, anchor, Some(close_fl))
+                let touch_port = if is_redroid {
+                    phone_frame::touch_port_from_serial(&ser_s)
+                        .filter(|&tp| phone_frame::probe_touch_port(tp))
+                } else {
+                    None
+                };
+                if let Some(frame) = fh {
+                    if let Some(tp) = touch_port {
+                        // Seamless embedded 60 FPS scrcpy inside our unified PhoneFrame + real kernel sec_touchscreen!
+                        if let Some(old_pid) = rv.lock().unwrap().remove(&pid_s) {
+                            adb::kill_pid(old_pid);
+                        }
+                        let pid = match launch_scrcpy_window_ex(&ser_s, &title, muted, true) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                frame.close();
+                                return Err(e);
+                            }
+                        };
+                        rv.lock().unwrap().insert(pid_s, pid);
+                        frame.attach_scrcpy(pid, Some(tp), &title);
+                        return Ok(pid);
+                    }
+                    // Fallback (AVD / non-touchd): launch standalone 60 FPS scrcpy at frame's exact position and dismiss frame
+                    let anchor = frame.anchor_position();
+                    let close_fl = Arc::new(AtomicBool::new(false));
+                    let res = launch_scrcpy_for_phone_styled(
+                        &rv,
+                        &pid_s,
+                        &ser_s,
+                        &title,
+                        muted,
+                        anchor,
+                        Some(close_fl.clone()),
+                    );
+                    if res.is_ok() {
+                        let f_close = frame.clone();
+                        std::thread::spawn(move || {
+                            for _ in 0..80 {
+                                if close_fl.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                            }
+                            f_close.close();
+                        });
+                    } else {
+                        frame.close();
+                    }
+                    return res;
+                }
+                launch_scrcpy_for_phone_styled(&rv, &pid_s, &ser_s, &title, muted, None, None)
             })
             .await
             .unwrap_or_else(|e| Err(e.to_string()));
-            if scrcpy_res.is_err() {
-                splash_close.store(true, Ordering::SeqCst);
-            }
             scrcpy_res.map(|_| ())
         };
 
@@ -2366,6 +2458,7 @@ pub fn spawn_boot_provisioner(
         }
 
         if !cancel.load(Ordering::SeqCst) {
+            report_progress(100, "Sẵn sàng!");
             if let Ok(conn) = db_arc.lock() {
                 let _ = phones::set_phone_state(&conn, &phone.id, "running");
                 db::log_event(
@@ -2375,6 +2468,7 @@ pub fn spawn_boot_provisioner(
                     &format!("Phone '{}' ({}) provisioned & running on {serial}", phone.name, phone.preset),
                 );
             }
+            finish_cleanup(&boot_progress, &phone.id);
         }
 
         // For AVD emulators, keep SIM signal oscillating naturally across 1-4 bars until stopped
@@ -2421,12 +2515,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scrcpy_args_use_aac_and_safe_max_size() {
+    fn scrcpy_args_use_aac_60fps_and_embedded_touch_flags() {
         let args = build_scrcpy_args("127.0.0.1:6300", "POCO-F6-2 [poco-f6]", false);
         assert!(args.contains(&"--audio-codec=aac".to_string()));
         assert!(!args.contains(&"--no-audio".to_string()));
-        assert!(args.contains(&"--max-size=1024".to_string()));
-        assert!(args.contains(&"--max-fps=30".to_string()));
+        assert!(args.contains(&"--max-size=1080".to_string()));
+        assert!(args.contains(&"--max-fps=60".to_string()));
+        assert!(args.contains(&"--video-bit-rate=8M".to_string()));
+        assert!(!args.contains(&"--mouse=disabled".to_string()));
+
+        let emb = build_scrcpy_args_ex("127.0.0.1:6300", "test ✓", false, true);
+        assert!(emb.contains(&"--mouse=disabled".to_string()));
+        assert!(emb.contains(&"--window-borderless".to_string()));
+        assert!(emb.contains(&"--max-fps=60".to_string()));
     }
 
     #[test]
@@ -2513,6 +2614,8 @@ mod tests {
             uptime_days: 18,
             created_at: String::new(),
             updated_at: String::new(),
+            boot_progress: 0,
+            boot_stage: String::new(),
         };
         let w = build_redroid_wifi_script(&phone);
         assert!(w.contains("ssid=NTT-FLETS-5G-1688"));
@@ -2532,6 +2635,8 @@ mod tests {
         assert!(rc.contains("on property:init.svc.console=running\n    stop console"));
         assert!(rc.contains("on property:init.svc.vendor.bluetooth-1-1=running\n    stop vendor.bluetooth-1-1"));
         assert!(rc.contains("on property:init.svc.vendor.bluetooth-1-1=restarting\n    stop vendor.bluetooth-1-1"));
+        assert!(rc.contains("service ah_touchd /vendor/bin/ah-touchd"));
+        assert!(rc.contains("start ah_touchd"));
         assert!(rc.contains("service ah_post_boot /system/bin/sh /vendor/bin/ah_post_boot_root.sh"));
         assert!(rc.contains("on property:sys.boot_completed=1\n    start ah_post_boot"));
 
@@ -2563,6 +2668,8 @@ mod tests {
             uptime_days: 18,
             created_at: String::new(),
             updated_at: String::new(),
+            boot_progress: 0,
+            boot_stage: String::new(),
         };
         let sig1 = compute_identity_signature(&tmp, &phone);
         let sig2 = compute_identity_signature(&tmp, &phone);

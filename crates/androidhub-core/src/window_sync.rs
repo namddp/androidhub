@@ -10,18 +10,29 @@ pub struct WindowItem {
 pub fn list_phone_windows() -> Vec<WindowItem> {
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, IsWindowVisible};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowTextW, IsWindowVisible,
+    };
 
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if !IsWindowVisible(hwnd).as_bool() {
             return BOOL(1);
         }
+        let mut cls_buf = [0u16; 128];
+        let cls_len = GetClassNameW(hwnd, &mut cls_buf);
+        let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+
         let mut buf = [0u16; 512];
         let len = GetWindowTextW(hwnd, &mut buf);
         if len > 0 {
             let title = String::from_utf16_lossy(&buf[..len as usize]);
             let lower = title.to_lowercase();
-            if lower.contains("android emulator") || lower.contains("scrcpy") || lower.starts_with("ah_") {
+            if cls == "AndroidHubPhoneFrame"
+                || lower.contains("android emulator")
+                || lower.contains("scrcpy")
+                || lower.starts_with("ah_")
+                || title.contains('✓')
+            {
                 let list = &mut *(lparam.0 as *mut Vec<WindowItem>);
                 list.push(WindowItem {
                     hwnd: hwnd.0 as isize,

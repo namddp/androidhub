@@ -6,6 +6,7 @@ pub mod db;
 pub mod human_touch;
 pub mod mcp;
 pub mod phone_apps;
+pub mod phone_frame;
 pub mod phone_runtime;
 pub mod phones;
 pub mod profiles;
@@ -18,6 +19,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BootProgressInfo {
+    pub percent: u8,
+    pub stage: String,
+    pub elapsed_secs: u64,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -33,6 +41,7 @@ pub struct AppState {
     pub running_viewers: Arc<Mutex<HashMap<String, u32>>>,
     pub running_modems: Arc<Mutex<HashMap<String, u32>>>,
     pub provisioner_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    pub boot_progress: Arc<Mutex<HashMap<String, BootProgressInfo>>>,
 }
 
 impl AppState {
@@ -42,6 +51,33 @@ impl AppState {
                 flag.store(true, Ordering::SeqCst);
             }
         }
+        self.clear_boot_progress(phone_id);
+    }
+
+    pub fn set_boot_progress(&self, phone_id: &str, percent: u8, stage: &str, elapsed_secs: u64) {
+        if let Ok(mut map) = self.boot_progress.lock() {
+            map.insert(
+                phone_id.to_string(),
+                BootProgressInfo {
+                    percent: percent.min(100),
+                    stage: stage.to_string(),
+                    elapsed_secs,
+                },
+            );
+        }
+    }
+
+    pub fn clear_boot_progress(&self, phone_id: &str) {
+        if let Ok(mut map) = self.boot_progress.lock() {
+            map.remove(phone_id);
+        }
+    }
+
+    pub fn snapshot_boot_progress(&self) -> HashMap<String, BootProgressInfo> {
+        self.boot_progress
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default()
     }
 
     pub fn new_provisioner_cancel(&self, phone_id: &str) -> Arc<AtomicBool> {
@@ -107,6 +143,7 @@ impl AppState {
             running_viewers: Arc::new(Mutex::new(HashMap::new())),
             running_modems: Arc::new(Mutex::new(HashMap::new())),
             provisioner_cancels: Arc::new(Mutex::new(HashMap::new())),
+            boot_progress: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 }
@@ -591,8 +628,15 @@ mod tests {
         );
         assert!(args.iter().any(|a| a == "virtio-tablet-pci,id=ah_tablet"));
         assert!(args.iter().any(|a| a == "tcp:127.0.0.1:44001,server=on,wait=off"));
+        assert!(args.iter().any(|a| a == "socket,id=tch,host=127.0.0.1,port=34101,server=on,wait=off"));
+        assert!(args.iter().any(|a| a == "virtserialport,chardev=tch,name=ah.touch"));
         assert_eq!(qemu_runner::default_qmp_port_for_adb(6300), 44000);
         assert_eq!(qemu_runner::default_qmp_port_for_adb(6305), 44005);
+        assert_eq!(qemu_runner::default_touch_port_for_adb(6300), 34100);
+        assert_eq!(qemu_runner::default_touch_port_for_adb(6305), 34105);
+        assert_eq!(phone_frame::touch_port_from_serial("127.0.0.1:6300"), Some(34100));
+        assert_eq!(phone_frame::touch_port_from_serial("emulator-5554"), None);
+        assert_eq!(phone_frame::map_to_touch_4095(540.0, 1080), 2048);
 
         assert_eq!(human_touch::map_to_qmp_abs(610.0, 1220), 16384);
         let cmd = human_touch::build_qmp_input_command(None, 16384, 16384, Some(true));

@@ -1,4 +1,4 @@
-use crate::{adb, qemu_runner};
+use crate::{adb, phone_frame, qemu_runner};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -543,8 +543,74 @@ fn try_qmp_human_long_press(serial: &str, x: i32, y: i32, hold_ms: u32) -> Optio
     Some(format!("qmp-virtio-input-longpress (127.0.0.1:{port}, {dur}ms)"))
 }
 
-/// Human-like single tap: prefers zero-root host-side QEMU QMP `virtio-input`, then native evdev MT, then `adb_tap`.
+fn try_ah_touchd_tap(serial: &str, x: i32, y: i32) -> Option<String> {
+    let port = phone_frame::touch_port_from_serial(serial)?;
+    let (sw, sh) = query_screen_size_fast(serial);
+    let nx = phone_frame::map_to_touch_4095(x as f64, sw);
+    let ny = phone_frame::map_to_touch_4095(y as f64, sh);
+    let hold_ms: u32 = rand::rng().random_range(68..=128);
+    phone_frame::send_touch_line(port, &format!("T {nx} {ny} {hold_ms}")).ok()?;
+    std::thread::sleep(Duration::from_millis((hold_ms as u64) + 25));
+    Some(format!("ah-touchd-uinput (127.0.0.1:{port}, sec_touchscreen)"))
+}
+
+fn try_ah_touchd_swipe(
+    serial: &str,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    duration_ms: u32,
+) -> Option<String> {
+    let port = phone_frame::touch_port_from_serial(serial)?;
+    let (sw, sh) = query_screen_size_fast(serial);
+    let nx1 = phone_frame::map_to_touch_4095(x1 as f64, sw);
+    let ny1 = phone_frame::map_to_touch_4095(y1 as f64, sh);
+    let nx2 = phone_frame::map_to_touch_4095(x2 as f64, sw);
+    let ny2 = phone_frame::map_to_touch_4095(y2 as f64, sh);
+    let dur = duration_ms.clamp(80, 3500);
+    phone_frame::send_touch_line(port, &format!("S {nx1} {ny1} {nx2} {ny2} {dur}")).ok()?;
+    std::thread::sleep(Duration::from_millis((dur as u64) + 35));
+    Some(format!("ah-touchd-bezier (127.0.0.1:{port}, sec_touchscreen, {dur}ms)"))
+}
+
+fn try_ah_touchd_long_press(serial: &str, x: i32, y: i32, hold_ms: u32) -> Option<String> {
+    let port = phone_frame::touch_port_from_serial(serial)?;
+    let (sw, sh) = query_screen_size_fast(serial);
+    let nx = phone_frame::map_to_touch_4095(x as f64, sw);
+    let ny = phone_frame::map_to_touch_4095(y as f64, sh);
+    let dur = hold_ms.clamp(400, 5000);
+    phone_frame::send_touch_line(port, &format!("T {nx} {ny} {dur}")).ok()?;
+    std::thread::sleep(Duration::from_millis((dur as u64) + 35));
+    Some(format!("ah-touchd-longpress (127.0.0.1:{port}, {dur}ms)"))
+}
+
+fn try_ah_touchd_pinch(
+    serial: &str,
+    cx: i32,
+    cy: i32,
+    start_dist: i32,
+    end_dist: i32,
+    duration_ms: u32,
+) -> Option<String> {
+    let port = phone_frame::touch_port_from_serial(serial)?;
+    let (sw, sh) = query_screen_size_fast(serial);
+    let ncx = phone_frame::map_to_touch_4095(cx as f64, sw);
+    let ncy = phone_frame::map_to_touch_4095(cy as f64, sh);
+    let avg_dim = ((sw + sh) / 2).max(1);
+    let r1 = phone_frame::map_to_touch_4095((start_dist as f64) * 0.5, avg_dim);
+    let r2 = phone_frame::map_to_touch_4095((end_dist as f64) * 0.5, avg_dim);
+    let dur = duration_ms.clamp(160, 2500);
+    phone_frame::send_touch_line(port, &format!("P {ncx} {ncy} {r1} {r2} {dur}")).ok()?;
+    std::thread::sleep(Duration::from_millis((dur as u64) + 35));
+    Some(format!("ah-touchd-pinch (127.0.0.1:{port}, {dur}ms)"))
+}
+
+/// Human-like single tap: prefers kernel `ah-touchd` (`sec_touchscreen`), then QMP `virtio-input`, then native evdev MT, then `adb_tap`.
 pub fn human_tap(serial: &str, data_root: &Path, x: i32, y: i32) -> Result<String, String> {
+    if let Some(mode) = try_ah_touchd_tap(serial, x, y) {
+        return Ok(mode);
+    }
     if let Some(mode) = try_qmp_human_tap(serial, x, y) {
         return Ok(mode);
     }
@@ -609,6 +675,9 @@ pub fn human_swipe(
     y2: i32,
     duration_ms: u32,
 ) -> Result<String, String> {
+    if let Some(mode) = try_ah_touchd_swipe(serial, x1, y1, x2, y2, duration_ms) {
+        return Ok(mode);
+    }
     if let Some(mode) = try_qmp_human_swipe(serial, x1, y1, x2, y2, duration_ms) {
         return Ok(mode);
     }
@@ -667,6 +736,9 @@ pub fn human_long_press(
     y: i32,
     hold_ms: u32,
 ) -> Result<String, String> {
+    if let Some(mode) = try_ah_touchd_long_press(serial, x, y, hold_ms) {
+        return Ok(mode);
+    }
     if let Some(mode) = try_qmp_human_long_press(serial, x, y, hold_ms) {
         return Ok(mode);
     }
@@ -732,6 +804,9 @@ pub fn human_pinch(
     end_dist: i32,
     duration_ms: u32,
 ) -> Result<String, String> {
+    if let Some(mode) = try_ah_touchd_pinch(serial, cx, cy, start_dist, end_dist, duration_ms) {
+        return Ok(mode);
+    }
     let caps = detect_touch_device(serial)?;
     let dur = duration_ms.clamp(180, 2500);
     let steps = (dur / 18).clamp(10, 48);

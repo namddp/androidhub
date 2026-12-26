@@ -166,13 +166,15 @@ export default function App() {
     loadAll();
   }, []);
 
+  const hasBootingPhone = phones.some((p) => p.state === 'booting');
   useEffect(() => {
-    if (tab !== 'phones' && !phones.some((p) => p.state === 'booting')) return;
+    if (tab !== 'phones' && !hasBootingPhone) return;
+    const pollMs = hasBootingPhone ? 750 : 3000;
     const interval = setInterval(() => {
       invoke('phones_list').then(setPhones).catch(() => {});
-    }, 3000);
+    }, pollMs);
     return () => clearInterval(interval);
-  }, [tab, phones.length]);
+  }, [tab, hasBootingPhone]);
 
   // Phone Actions
   const handleSaveCreatePhone = async (payload) => {

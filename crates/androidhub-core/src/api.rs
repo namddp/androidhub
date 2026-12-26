@@ -1,6 +1,6 @@
 use crate::{
-    adb, ai_client, credentials, db, human_touch, mcp, phone_apps, phone_runtime, phones, profiles,
-    proxies, qemu_runner, window_sync, AppState, OperationStatus,
+    adb, ai_client, credentials, db, human_touch, mcp, phone_apps, phone_frame, phone_runtime,
+    phones, profiles, proxies, qemu_runner, window_sync, AppState, OperationStatus,
 };
 use axum::{
     extract::{
@@ -749,8 +749,12 @@ async fn list_phone_presets_api() -> Json<Value> {
 }
 
 async fn list_phones_api(State(state): State<AppState>) -> Json<Value> {
-    let conn = state.db.lock().unwrap();
-    let list = phones::list_phones(&conn).unwrap_or_default();
+    let mut list = {
+        let conn = state.db.lock().unwrap();
+        phones::list_phones(&conn).unwrap_or_default()
+    };
+    let prog = state.snapshot_boot_progress();
+    phones::enrich_phones_with_boot_progress(&mut list, &prog);
     Json(json!({ "phones": list }))
 }
 
@@ -803,6 +807,7 @@ async fn start_phone_api(
                     state.data_root.clone(),
                     state.db.clone(),
                     state.running_viewers.clone(),
+                    state.boot_progress.clone(),
                     p,
                     lp,
                     scrcpy_ready,
@@ -860,6 +865,9 @@ async fn stop_phone_api(
                 .ok_or_else(|| "phone_not_found".to_string())?
         };
         let _ = phones::stop_phone_process(&phone, &st.db, &st.running_phones);
+        if let Some(tp) = phone_frame::touch_port_from_serial(&phone.adb_serial) {
+            phone_frame::disconnect_touch_port(tp);
+        }
         let conn = st.db.lock().unwrap();
         db::log_event(&conn, "INFO", "api", &format!("Stopped phone '{}'", phone.name));
         Ok::<(), String>(())

@@ -700,6 +700,11 @@ pub fn default_qmp_port_for_adb(adb_port: u16) -> u16 {
     44000u16.saturating_add(adb_port.saturating_sub(6300))
 }
 
+/// Deterministic localhost virtio-serial touch port paired with a QEMU-Redroid ADB port (`6300..6499` -> `34100..34299`).
+pub fn default_touch_port_for_adb(adb_port: u16) -> u16 {
+    34100u16.saturating_add(adb_port.saturating_sub(6300))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_qemu_launch_args_full(
     pack_dir: &Path,
@@ -789,6 +794,7 @@ pub fn build_qemu_launch_args_with_gpu_mode(
     let boot_log = phone_dir.join("boot.log").to_string_lossy().to_string();
     let clamped_mono = mono_offset_secs.min(uptime_offset_secs);
     let qmp_port = default_qmp_port_for_adb(adb_port);
+    let touch_port = default_touch_port_for_adb(adb_port);
     let vm_mem_mb = recommended_vm_memory_mb();
     let vm_vcpus = recommended_vm_vcpus();
     let gpu_cmdline = if host_virgl_gpu {
@@ -862,6 +868,8 @@ pub fn build_qemu_launch_args_with_gpu_mode(
         "-device".into(), "virtio-serial-pci".into(),
         "-chardev".into(), format!("socket,id=mdm,host=127.0.0.1,port={modem_port},server=off,reconnect=1"),
         "-device".into(), "virtserialport,chardev=mdm,name=ah.modem".into(),
+        "-chardev".into(), format!("socket,id=tch,host=127.0.0.1,port={touch_port},server=on,wait=off"),
+        "-device".into(), "virtserialport,chardev=tch,name=ah.touch".into(),
     ]);
     args
 }

@@ -468,6 +468,7 @@ fn call_tool(state: &AppState, name: &str, args: &Value) -> Result<Value, String
                     state.data_root.clone(),
                     state.db.clone(),
                     state.running_viewers.clone(),
+                    state.boot_progress.clone(),
                     phone,
                     lp,
                     scrcpy_ready,

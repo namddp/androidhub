@@ -1,8 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use androidhub_core::{
-    adb, api, credentials, db, human_touch, mcp, phone_apps, phone_runtime, phones, profiles,
-    proxies, qemu_runner, window_sync, AppState,
+    adb, api, credentials, db, human_touch, mcp, phone_apps, phone_frame, phone_runtime, phones,
+    profiles, proxies, qemu_runner, window_sync, AppState,
 };
 use serde_json::{json, Value};
 use tauri::State;
@@ -167,8 +167,13 @@ async fn profile_backup(state: State<'_, AppState>, id: String) -> Result<String
 
 #[tauri::command]
 fn phones_list(state: State<AppState>) -> Result<Vec<phones::PhoneProfile>, String> {
-    let conn = state.db.lock().unwrap();
-    phones::list_phones(&conn)
+    let mut list = {
+        let conn = state.db.lock().unwrap();
+        phones::list_phones(&conn)?
+    };
+    let prog = state.snapshot_boot_progress();
+    phones::enrich_phones_with_boot_progress(&mut list, &prog);
+    Ok(list)
 }
 
 #[tauri::command]
@@ -311,6 +316,7 @@ async fn phone_start(state: State<'_, AppState>, id: String) -> Result<(), Strin
             state.data_root.clone(),
             state.db.clone(),
             state.running_viewers.clone(),
+            state.boot_progress.clone(),
             p_clone,
             lp,
             scrcpy_ready,
@@ -321,7 +327,7 @@ async fn phone_start(state: State<'_, AppState>, id: String) -> Result<(), Strin
         let pid_c = p_clone.id.clone();
         let rt = p_clone.runtime.clone();
         let ser = p_clone.adb_serial.clone();
-        let title = format!("{} [{}]", p_clone.name, p_clone.preset);
+        let title = format!("{} ✓", p_clone.name);
         let muted = p_clone.muted;
         let _ = tauri::async_runtime::spawn_blocking(move || {
             if let Ok(serial) = adb::resolve_online_serial(&rt, &ser) {
@@ -349,7 +355,7 @@ async fn phone_open_screen(state: State<'_, AppState>, id: String) -> Result<(),
             &st.running_viewers,
             &phone.id,
             &serial,
-            &format!("{} [{}]", phone.name, phone.preset),
+            &format!("{} ✓", phone.name),
             phone.muted,
         )?;
         Ok(())
@@ -382,6 +388,9 @@ async fn phone_stop(state: State<'_, AppState>, id: String) -> Result<(), String
         {
             let conn = st.db.lock().unwrap();
             db::log_event(&conn, "INFO", "phone", &format!("Stopped phone '{}'", phone.name));
+        }
+        if let Some(tp) = phone_frame::touch_port_from_serial(&phone.adb_serial) {
+            phone_frame::disconnect_touch_port(tp);
         }
         phones::stop_phone_process(&phone, &st.db, &st.running_phones)
     })
@@ -463,6 +472,7 @@ async fn phones_batch_action(
                                     st.data_root.clone(),
                                     st.db.clone(),
                                     st.running_viewers.clone(),
+                                    st.boot_progress.clone(),
                                     p,
                                     lp,
                                     scrcpy_ready,

@@ -34,6 +34,28 @@ pub struct PhoneProfile {
     pub uptime_days: i64,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub boot_progress: u8,
+    #[serde(default)]
+    pub boot_stage: String,
+}
+
+pub fn enrich_phones_with_boot_progress(
+    list: &mut [PhoneProfile],
+    progress_map: &HashMap<String, crate::BootProgressInfo>,
+) {
+    for p in list.iter_mut() {
+        if let Some(info) = progress_map.get(&p.id) {
+            p.boot_progress = info.percent;
+            p.boot_stage = info.stage.clone();
+        } else if p.state == "running" {
+            p.boot_progress = 100;
+            p.boot_stage.clear();
+        } else {
+            p.boot_progress = 0;
+            p.boot_stage.clear();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -330,6 +352,8 @@ pub fn list_phones(conn: &Connection) -> Result<Vec<PhoneProfile>, String> {
                 uptime_days: row.get::<_, i64>(22).unwrap_or(18),
                 created_at: row.get(23)?,
                 updated_at: row.get(24)?,
+                boot_progress: 0,
+                boot_stage: String::new(),
             })
         })
         .map_err(|e| e.to_string())?;
@@ -393,6 +417,8 @@ pub fn create_phone(
         uptime_days,
         created_at: now.clone(),
         updated_at: now,
+        boot_progress: 0,
+        boot_stage: String::new(),
     })
 }
 
@@ -1110,6 +1136,8 @@ mod tests {
             uptime_days: 18,
             created_at: String::new(),
             updated_at: String::new(),
+            boot_progress: 0,
+            boot_stage: String::new(),
         };
 
         let p1 = resolve_phone_uptime_profile(&tmp, &phone);

@@ -307,30 +307,52 @@ export default function PhoneTable({
                       )}
                     </td>
                     <td className="p-3">
-                      <span
-                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium ${
-                          p.state === 'running'
-                            ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
-                            : p.state === 'booting'
-                            ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30'
-                            : 'bg-slate-800 text-slate-400'
-                        }`}
-                      >
+                      {p.state === 'booting' ? (
+                        <div className="min-w-[148px] space-y-1">
+                          <div className="flex items-center justify-between gap-2 text-[11px] font-semibold">
+                            <span className="inline-flex items-center gap-1.5 text-emerald-300">
+                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
+                              Đang mở
+                            </span>
+                            <span className="font-mono text-emerald-400">
+                              {Math.max(1, Math.min(100, Number(p.boot_progress || 0)))}%
+                            </span>
+                          </div>
+                          <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden border border-slate-700/70">
+                            <div
+                              className="h-full bg-emerald-500 transition-all duration-300"
+                              style={{
+                                width: `${Math.max(4, Math.min(100, Number(p.boot_progress || 4)))}%`,
+                              }}
+                            />
+                          </div>
+                          {p.boot_stage && (
+                            <div
+                              className="text-[10px] text-slate-400 truncate max-w-[175px]"
+                              title={p.boot_stage}
+                            >
+                              {p.boot_stage}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
                         <span
-                          className={`w-1.5 h-1.5 rounded-full ${
+                          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium ${
                             p.state === 'running'
-                              ? 'bg-emerald-400 animate-pulse'
-                              : p.state === 'booting'
-                              ? 'bg-cyan-400 animate-ping'
-                              : 'bg-slate-500'
+                              ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                              : 'bg-slate-800 text-slate-400'
                           }`}
-                        />
-                        {p.state === 'running'
-                          ? 'Đang chạy'
-                          : p.state === 'booting'
-                          ? 'Đang khởi động...'
-                          : 'Đã dừng'}
-                      </span>
+                        >
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full ${
+                              p.state === 'running'
+                                ? 'bg-emerald-400 animate-pulse'
+                                : 'bg-slate-500'
+                            }`}
+                          />
+                          {p.state === 'running' ? 'Đang chạy' : 'Đã dừng'}
+                        </span>
+                      )}
                     </td>
                     <td className="p-3">
                       <div className="flex items-center justify-end gap-1.5">
