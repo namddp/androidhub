@@ -7,6 +7,7 @@
  *      ABS_MT_TOUCH_MAJOR/MINOR (0..255), ABS_MT_PRESSURE (0..255),
  *      ABS_MT_TRACKING_ID (0..65535), BTN_TOUCH.
  *   2. "gpio_keys" for instant hardware Back / Home / Recents / Volume / Power.
+ *   3. "Keyboard K380" full physical keyboard (A-Z, 0-9, Numpad, symbols, modifiers, arrows).
  *
  * Reads ultra-low-latency line commands from QEMU virtio-serial port "ah.touch":
  *   D <slot> <x> <y> <pressure> <major> <minor>  - Finger down
@@ -15,8 +16,11 @@
  *   S <x1> <y1> <x2> <y2> <dur_ms>               - 120Hz human Bezier swipe/flick
  *   T <x> <y> <hold_ms>                          - Human micro-roll tap
  *   P <cx> <cy> <r1> <r2> <dur_ms>               - True 2-finger pinch
- *   K <keycode>                                  - Hardware key tap
- *   R                                            - Release all active fingers
+ *   K <keycode>                                  - Hardware key tap (gpio_keys)
+ *   KD <keycode>                                 - Physical keyboard key down (Keyboard K380)
+ *   KU <keycode>                                 - Physical keyboard key up (Keyboard K380)
+ *   KR                                           - Release all held keyboard keys
+ *   R                                            - Release all active fingers & keys
  */
 
 #define _GNU_SOURCE
@@ -56,6 +60,7 @@ typedef struct {
 } SlotState;
 
 static SlotState g_slots[MAX_SLOTS];
+static uint8_t g_keys_down[256];
 static int g_next_tid = 100;
 static uint32_t g_rng_state = 0x5A17C3D9u;
 
@@ -213,8 +218,7 @@ static int create_keys_uinput(void) {
     ioctl(fd, UI_SET_EVBIT, EV_KEY);
     static const int keys[] = {
         KEY_BACK, KEY_HOME, KEY_HOMEPAGE, KEY_APPSELECT,
-        KEY_MENU, KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_POWER,
-        KEY_ESC, KEY_ENTER
+        KEY_MENU, KEY_VOLUMEUP, KEY_VOLUMEDOWN, KEY_POWER
     };
     for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
         ioctl(fd, UI_SET_KEYBIT, keys[i]);
@@ -232,9 +236,67 @@ static int create_keys_uinput(void) {
         close(fd);
         return -1;
     }
+    sleep_us(25000);
+    sync_dev_input_nodes();
+    return fd;
+}
+
+static int create_keyboard_uinput(void) {
+    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    if (fd < 0) return -1;
+
+    ioctl(fd, UI_SET_EVBIT, EV_SYN);
+    ioctl(fd, UI_SET_EVBIT, EV_KEY);
+    /* Register standard full PC keyboard keys (matching Keyboard K380 layout) */
+    for (int k = KEY_ESC; k <= KEY_KPDOT; k++) {
+        ioctl(fd, UI_SET_KEYBIT, k);
+    }
+    static const int extra_keys[] = {
+        KEY_F11, KEY_F12, KEY_KPENTER, KEY_RIGHTCTRL, KEY_KPSLASH, KEY_SYSRQ,
+        KEY_RIGHTALT, KEY_HOME, KEY_UP, KEY_PAGEUP, KEY_LEFT, KEY_RIGHT,
+        KEY_END, KEY_DOWN, KEY_PAGEDOWN, KEY_INSERT, KEY_DELETE,
+        KEY_MUTE, KEY_VOLUMEDOWN, KEY_VOLUMEUP, KEY_POWER, KEY_KPEQUAL,
+        KEY_LEFTMETA, KEY_RIGHTMETA, KEY_COMPOSE
+    };
+    for (size_t i = 0; i < sizeof(extra_keys) / sizeof(extra_keys[0]); i++) {
+        ioctl(fd, UI_SET_KEYBIT, extra_keys[i]);
+    }
+
+    struct uinput_setup usetup;
+    memset(&usetup, 0, sizeof(usetup));
+    usetup.id.bustype = BUS_BLUETOOTH;
+    usetup.id.vendor = 0x046d;
+    usetup.id.product = 0xb342;
+    usetup.id.version = 0x0001;
+    strncpy(usetup.name, "Keyboard K380", UINPUT_MAX_NAME_SIZE - 1);
+
+    if (ioctl(fd, UI_DEV_SETUP, &usetup) < 0 || ioctl(fd, UI_DEV_CREATE) < 0) {
+        close(fd);
+        return -1;
+    }
     sleep_us(30000);
     sync_dev_input_nodes();
     return fd;
+}
+
+static void kbd_key_state(int kbd_fd, int code, int down) {
+    if (kbd_fd < 0 || code <= 0 || code >= 256) return;
+    emit_ev(kbd_fd, EV_KEY, (uint16_t)code, down ? 1 : 0);
+    emit_sync(kbd_fd);
+    g_keys_down[code] = down ? 1 : 0;
+}
+
+static void release_all_keys(int kbd_fd) {
+    if (kbd_fd < 0) return;
+    int any = 0;
+    for (int k = 1; k < 256; k++) {
+        if (g_keys_down[k]) {
+            emit_ev(kbd_fd, EV_KEY, (uint16_t)k, 0);
+            g_keys_down[k] = 0;
+            any = 1;
+        }
+    }
+    if (any) emit_sync(kbd_fd);
 }
 
 static void slot_down(int tfd, int slot, int x, int y, int pressure, int major, int minor, int ramp) {
@@ -493,7 +555,7 @@ static void do_key_tap(int kfd, int code) {
     emit_sync(kfd);
 }
 
-static void handle_line(int tfd, int kfd, const char *line) {
+static void handle_line(int tfd, int kfd, int kbd_fd, const char *line) {
     int a = 0, b = 0, c = 0, d = 0, e = 0, f = 0;
     if (line[0] == 'D' && line[1] == ' ') {
         int n = sscanf(line + 2, "%d %d %d %d %d %d", &a, &b, &c, &d, &e, &f);
@@ -533,12 +595,23 @@ static void handle_line(int tfd, int kfd, const char *line) {
             if (n < 5) e = 320;
             do_human_pinch(tfd, a, b, c, d, e);
         }
+    } else if (line[0] == 'K' && line[1] == 'D' && line[2] == ' ') {
+        if (sscanf(line + 3, "%d", &a) == 1) {
+            kbd_key_state(kbd_fd, a, 1);
+        }
+    } else if (line[0] == 'K' && line[1] == 'U' && line[2] == ' ') {
+        if (sscanf(line + 3, "%d", &a) == 1) {
+            kbd_key_state(kbd_fd, a, 0);
+        }
+    } else if (line[0] == 'K' && line[1] == 'R') {
+        release_all_keys(kbd_fd);
     } else if (line[0] == 'K' && line[1] == ' ') {
         if (sscanf(line + 2, "%d", &a) == 1) {
             do_key_tap(kfd, a);
         }
     } else if (line[0] == 'R') {
         release_all_slots(tfd);
+        release_all_keys(kbd_fd);
     }
 }
 
@@ -604,6 +677,7 @@ int main(void) {
     }
 
     int kfd = create_keys_uinput();
+    int kbd_fd = create_keyboard_uinput();
 
     char vport[128] = {0};
     while (!g_stop) {
@@ -638,8 +712,9 @@ int main(void) {
                 break;
             }
             if (pf.revents & POLLHUP) {
-                /* Host disconnected TCP client; release any active finger & wait briefly */
+                /* Host disconnected TCP client; release any active finger/keys & wait briefly */
                 release_all_slots(tfd);
+                release_all_keys(kbd_fd);
                 sleep_us(50000);
                 continue;
             }
@@ -647,6 +722,7 @@ int main(void) {
             if (n <= 0) {
                 if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
                 release_all_slots(tfd);
+                release_all_keys(kbd_fd);
                 sleep_us(50000);
                 break;
             }
@@ -656,7 +732,7 @@ int main(void) {
                 if (ch == '\n') {
                     line[llen] = '\0';
                     if (llen > 0) {
-                        handle_line(tfd, kfd, line);
+                        handle_line(tfd, kfd, kbd_fd, line);
                     }
                     llen = 0;
                 } else if (llen + 1 < sizeof(line)) {
@@ -665,16 +741,22 @@ int main(void) {
             }
         }
         release_all_slots(tfd);
+        release_all_keys(kbd_fd);
         close(pfd);
         sleep_us(150000);
     }
 
     release_all_slots(tfd);
+    release_all_keys(kbd_fd);
     ioctl(tfd, UI_DEV_DESTROY);
     close(tfd);
     if (kfd >= 0) {
         ioctl(kfd, UI_DEV_DESTROY);
         close(kfd);
+    }
+    if (kbd_fd >= 0) {
+        ioctl(kbd_fd, UI_DEV_DESTROY);
+        close(kbd_fd);
     }
     return 0;
 }

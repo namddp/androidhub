@@ -269,14 +269,15 @@ def handle_client(conn: socket.socket, identity: dict, signal: DynamicSignal) ->
     stop_evt = threading.Event()
 
     def push_unsolicited_csq() -> None:
-        # Push initial registration + +CSQ shortly after connect, then update dynamically across 1-4 bars
-        time.sleep(3.0)
+        # Push initial registration + +CSQ quickly after connect, then update dynamically across 1-4 bars
+        time.sleep(0.8)
         lac = str(identity.get("lac", "0754"))
         cid = str(identity.get("cell_id", "0A5C3618"))
         reg_burst = (
             f'\r\n+CREG: 1,"{lac}","{cid}",7\r\n'
             f'\r\n+CGREG: 1,"{lac}","{cid}",7\r\n'
             f'\r\n+CEREG: 1,"{lac}","{cid}",7\r\n'
+            f'\r\n{signal.format_cuttlefish_csq()}\r\n'
         ).encode("utf-8")
         with send_lock:
             try:

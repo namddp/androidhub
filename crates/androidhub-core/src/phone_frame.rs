@@ -98,6 +98,155 @@ pub fn disconnect_touch_port(port: u16) {
     }
 }
 
+/// Maps a Windows Virtual-Key code (`VK_*`) + `lparam` to a Linux `input-event-codes.h` keycode
+/// for our guest `/dev/uinput` `Keyboard K380`.
+/// Both top-row digits (`0x30..=0x39`) and Numpad digits (`VK_NUMPAD0..=VK_NUMPAD9`) map directly
+/// to Linux `KEY_0..KEY_9` so typing numbers ALWAYS works regardless of Android NumLock state.
+pub fn win_vk_to_linux_key(vk: u32, lparam: isize) -> Option<u16> {
+    let is_ext = ((lparam >> 24) & 1) != 0;
+    let scancode = ((lparam >> 16) & 0xFF) as u16;
+    match vk {
+        // Top-row digits 0..9 AND Numpad digits 0..9 -> Linux KEY_0..KEY_9
+        0x30 | 0x60 => Some(11), // KEY_0
+        0x31 | 0x61 => Some(2),  // KEY_1
+        0x32 | 0x62 => Some(3),  // KEY_2
+        0x33 | 0x63 => Some(4),  // KEY_3
+        0x34 | 0x64 => Some(5),  // KEY_4
+        0x35 | 0x65 => Some(6),  // KEY_5
+        0x36 | 0x66 => Some(7),  // KEY_6
+        0x37 | 0x67 => Some(8),  // KEY_7
+        0x38 | 0x68 => Some(9),  // KEY_8
+        0x39 | 0x69 => Some(10), // KEY_9
+        // Alphabet A..Z
+        0x41 => Some(30), // KEY_A
+        0x42 => Some(48), // KEY_B
+        0x43 => Some(46), // KEY_C
+        0x44 => Some(32), // KEY_D
+        0x45 => Some(18), // KEY_E
+        0x46 => Some(33), // KEY_F
+        0x47 => Some(34), // KEY_G
+        0x48 => Some(35), // KEY_H
+        0x49 => Some(23), // KEY_I
+        0x4A => Some(36), // KEY_J
+        0x4B => Some(37), // KEY_K
+        0x4C => Some(38), // KEY_L
+        0x4D => Some(50), // KEY_M
+        0x4E => Some(49), // KEY_N
+        0x4F => Some(24), // KEY_O
+        0x50 => Some(25), // KEY_P
+        0x51 => Some(16), // KEY_Q
+        0x52 => Some(19), // KEY_R
+        0x53 => Some(31), // KEY_S
+        0x54 => Some(20), // KEY_T
+        0x55 => Some(22), // KEY_U
+        0x56 => Some(47), // KEY_V
+        0x57 => Some(17), // KEY_W
+        0x58 => Some(45), // KEY_X
+        0x59 => Some(21), // KEY_Y
+        0x5A => Some(44), // KEY_Z
+        // Editing & Navigation
+        0x08 => Some(14),  // KEY_BACKSPACE
+        0x09 => Some(15),  // KEY_TAB
+        0x0D => Some(28),  // KEY_ENTER
+        0x1B => Some(1),   // KEY_ESC
+        0x20 => Some(57),  // KEY_SPACE
+        0x21 => Some(104), // KEY_PAGEUP
+        0x22 => Some(109), // KEY_PAGEDOWN
+        0x23 => Some(107), // KEY_END
+        0x24 => Some(102), // KEY_HOME
+        0x25 => Some(105), // KEY_LEFT
+        0x26 => Some(103), // KEY_UP
+        0x27 => Some(106), // KEY_RIGHT
+        0x28 => Some(108), // KEY_DOWN
+        0x2D => Some(110), // KEY_INSERT
+        0x2E => Some(111), // KEY_DELETE
+        // Numpad operators
+        0x6A => Some(55), // KEY_KPASTERISK
+        0x6B => Some(78), // KEY_KPPLUS
+        0x6D => Some(12), // KEY_MINUS
+        0x6E => Some(52), // KEY_DOT
+        0x6F => Some(53), // KEY_SLASH
+        // Punctuation (US QWERTY OEM keys)
+        0xBA => Some(39), // KEY_SEMICOLON
+        0xBB => Some(13), // KEY_EQUAL
+        0xBC => Some(51), // KEY_COMMA
+        0xBD => Some(12), // KEY_MINUS
+        0xBE => Some(52), // KEY_DOT
+        0xBF => Some(53), // KEY_SLASH
+        0xC0 => Some(41), // KEY_GRAVE
+        0xDB => Some(26), // KEY_LEFTBRACE
+        0xDC => Some(43), // KEY_BACKSLASH
+        0xDD => Some(27), // KEY_RIGHTBRACE
+        0xDE => Some(40), // KEY_APOSTROPHE
+        // Modifiers
+        0x10 => Some(if scancode == 0x36 { 54 } else { 42 }), // RSHIFT / LSHIFT
+        0xA0 => Some(42),                                     // LSHIFT
+        0xA1 => Some(54),                                     // RSHIFT
+        0x11 => Some(if is_ext { 97 } else { 29 }),           // RCTRL / LCTRL
+        0xA2 => Some(29),                                     // LCTRL
+        0xA3 => Some(97),                                     // RCTRL
+        0x12 => Some(if is_ext { 100 } else { 56 }),          // RALT / LALT
+        0xA4 => Some(56),                                     // LALT
+        0xA5 => Some(100),                                    // RALT
+        0x14 => Some(58),                                     // KEY_CAPSLOCK
+        _ => None,
+    }
+}
+
+/// Maps a printable ASCII character to `(linux_keycode, needs_shift)` for instant `Ctrl+V` paste.
+pub fn ascii_char_to_linux_key(ch: char) -> Option<(u16, bool)> {
+    match ch {
+        'a'..='z' => {
+            let vk = (ch as u8 - b'a' + 0x41) as u32;
+            win_vk_to_linux_key(vk, 0).map(|k| (k, false))
+        }
+        'A'..='Z' => {
+            let vk = (ch as u8 - b'A' + 0x41) as u32;
+            win_vk_to_linux_key(vk, 0).map(|k| (k, true))
+        }
+        '0'..='9' => {
+            let vk = (ch as u8 - b'0' + 0x30) as u32;
+            win_vk_to_linux_key(vk, 0).map(|k| (k, false))
+        }
+        ' ' => Some((57, false)),
+        '\n' | '\r' => Some((28, false)),
+        '\t' => Some((15, false)),
+        '-' => Some((12, false)),
+        '_' => Some((12, true)),
+        '=' => Some((13, false)),
+        '+' => Some((13, true)),
+        '[' => Some((26, false)),
+        '{' => Some((26, true)),
+        ']' => Some((27, false)),
+        '}' => Some((27, true)),
+        '\\' => Some((43, false)),
+        '|' => Some((43, true)),
+        ';' => Some((39, false)),
+        ':' => Some((39, true)),
+        '\'' => Some((40, false)),
+        '"' => Some((40, true)),
+        '`' => Some((41, false)),
+        '~' => Some((41, true)),
+        ',' => Some((51, false)),
+        '<' => Some((51, true)),
+        '.' => Some((52, false)),
+        '>' => Some((52, true)),
+        '/' => Some((53, false)),
+        '?' => Some((53, true)),
+        '!' => Some((2, true)),
+        '@' => Some((3, true)),
+        '#' => Some((4, true)),
+        '$' => Some((5, true)),
+        '%' => Some((6, true)),
+        '^' => Some((7, true)),
+        '&' => Some((8, true)),
+        '*' => Some((9, true)),
+        '(' => Some((10, true)),
+        ')' => Some((11, true)),
+        _ => None,
+    }
+}
+
 /// Checks quickly whether `ah.touch` TCP server on `port` is reachable.
 pub fn probe_touch_port(port: u16) -> bool {
     send_touch_line(port, "PING").is_ok()
@@ -160,7 +309,9 @@ mod win_frame {
         DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FONT_CHARSET, FONT_CLIP_PRECISION,
         FONT_OUTPUT_PRECISION, FONT_QUALITY, HGDIOBJ, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
     };
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SetFocus, VK_CONTROL};
     use windows::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRectEx, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
@@ -173,8 +324,9 @@ mod win_frame {
         LR_LOADFROMFILE, MSG, MSLLHOOKSTRUCT, PM_REMOVE, SPI_GETWORKAREA, SWP_FRAMECHANGED,
         SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOW,
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY,
-        WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-        WM_MOVE, WM_PAINT, WM_RBUTTONDOWN, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION,
+        WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT, WM_RBUTTONDOWN,
+        WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_CAPTION,
         WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
         WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
     };
@@ -529,6 +681,29 @@ mod win_frame {
         ctx.hwnd
     }
 
+    unsafe fn read_windows_clipboard_text() -> Option<String> {
+        const CF_UNICODETEXT: u32 = 13;
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let mut result = None;
+        if let Ok(hmem) = GetClipboardData(CF_UNICODETEXT) {
+            let hglobal = windows::Win32::Foundation::HGLOBAL(hmem.0);
+            let ptr = GlobalLock(hglobal) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while len < 4096 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                result = Some(String::from_utf16_lossy(slice));
+                let _ = GlobalUnlock(hglobal);
+            }
+        }
+        let _ = CloseClipboard();
+        result
+    }
+
     struct FrameWndState {
         name: String,
         model_label: String,
@@ -539,6 +714,7 @@ mod win_frame {
         embedded_child: Option<HWND>,
         embedded_pid: Option<u32>,
         touch_port: Option<u16>,
+        touch_tx: Option<mpsc::Sender<String>>,
         last_title_pct: i32,
     }
 
@@ -799,14 +975,72 @@ mod win_frame {
             WM_APP_FOCUS_CHILD | WM_SETFOCUS => {
                 if msg == WM_APP_FOCUS_CHILD {
                     let _ = SetForegroundWindow(hwnd);
-                }
-                if !ptr.is_null() {
-                    let st = &*ptr;
-                    if let Some(child) = st.embedded_child {
-                        let _ = SetFocus(Some(child));
-                    }
+                    // Focus our own same-process AndroidHubPhoneFrame so WM_KEYDOWN/WM_KEYUP
+                    // always arrive reliably and stream directly to guest Keyboard K380!
+                    let _ = SetFocus(Some(hwnd));
                 }
                 LRESULT(0)
+            }
+            WM_KILLFOCUS => {
+                if !ptr.is_null() {
+                    let st = &*ptr;
+                    if let Some(ref tx) = st.touch_tx {
+                        let _ = tx.send("KR".to_string());
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                if !ptr.is_null() {
+                    let st = &*ptr;
+                    if let Some(ref tx) = st.touch_tx {
+                        let vk = wparam.0 as u32;
+                        let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                        // Ctrl+V -> paste Windows clipboard text cleanly via Keyboard K380
+                        if vk == 0x56 && ctrl_down && msg == WM_KEYDOWN {
+                            if let Some(clip) = read_windows_clipboard_text() {
+                                let tx_paste = tx.clone();
+                                std::thread::spawn(move || {
+                                    let _ = tx_paste.send("KU 29".to_string());
+                                    let _ = tx_paste.send("KU 97".to_string());
+                                    for ch in clip.chars().take(512) {
+                                        if let Some((code, shift)) = ascii_char_to_linux_key(ch) {
+                                            if shift {
+                                                let _ = tx_paste.send("KD 42".to_string());
+                                            }
+                                            let _ = tx_paste.send(format!("KD {code}"));
+                                            std::thread::sleep(Duration::from_millis(6));
+                                            let _ = tx_paste.send(format!("KU {code}"));
+                                            if shift {
+                                                let _ = tx_paste.send("KU 42".to_string());
+                                            }
+                                            std::thread::sleep(Duration::from_millis(6));
+                                        }
+                                    }
+                                });
+                                return LRESULT(0);
+                            }
+                        }
+                        if let Some(linux_code) = win_vk_to_linux_key(vk, lparam.0) {
+                            let _ = tx.send(format!("KD {linux_code}"));
+                            return LRESULT(0);
+                        }
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_KEYUP | WM_SYSKEYUP => {
+                if !ptr.is_null() {
+                    let st = &*ptr;
+                    if let Some(ref tx) = st.touch_tx {
+                        let vk = wparam.0 as u32;
+                        if let Some(linux_code) = win_vk_to_linux_key(vk, lparam.0) {
+                            let _ = tx.send(format!("KU {linux_code}"));
+                            return LRESULT(0);
+                        }
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_PAINT => {
                 if !ptr.is_null() {
@@ -970,6 +1204,7 @@ mod win_frame {
                 embedded_child: None,
                 embedded_pid: None,
                 touch_port: None,
+                touch_tx: None,
                 last_title_pct: 2,
             });
             let state_ptr = Box::into_raw(state);
@@ -1097,6 +1332,7 @@ mod win_frame {
                             if let Some(tp) = touch_port {
                                 ensure_global_mouse_hook();
                                 let tx = spawn_touch_writer(tp);
+                                st.touch_tx = Some(tx.clone());
                                 if let Ok(mut reg) = hook_registry().lock() {
                                     let raw = hwnd.0 as isize;
                                     reg.frames.retain(|e| e.frame_hwnd != raw);
@@ -1108,6 +1344,7 @@ mod win_frame {
                                 }
                             }
                             attached = true;
+                            let _ = SetFocus(Some(hwnd));
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         } else {
                             // scrcpy failed to show window: close loading frame cleanly

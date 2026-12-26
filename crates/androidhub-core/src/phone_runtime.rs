@@ -237,6 +237,7 @@ pub fn build_scrcpy_args_ex(
     ];
     if embedded_real_touch {
         args.push("--mouse=disabled".to_string());
+        args.push("--keyboard=disabled".to_string());
         args.push("--window-borderless".to_string());
         args.push("--window-x=-32000".to_string());
         args.push("--window-y=-32000".to_string());
@@ -803,7 +804,7 @@ pub fn compute_identity_signature(data_root: &Path, phone: &phones::PhoneProfile
     let up = phones::resolve_phone_uptime_profile(data_root, phone);
 
     let payload = format!(
-        "ah-early-v8|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|berberis-0.2.3",
+        "ah-early-v9|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|berberis-0.2.3",
         phone.preset,
         p.model,
         p.fingerprint,
@@ -1156,7 +1157,10 @@ fn apply_identity_with_resetprop(
             "nohup sh -c 'echo $$ > /data/local/tmp/uptime_ticker.pid; u={base_uptime_secs}; idl={base_idle_secs}; while true; do sleep 5; u=$((u+5)); idl=$((idl+17)); c1=$(( (u*37)%100 )); c2=$(( (idl*53)%100 )); printf \"%s.%02d %s.%02d\\n\" \"$u\" \"$c1\" \"$idl\" \"$c2\" > /data/local/tmp/fake_uptime; done' >/dev/null 2>&1 &"
         ));
     } else {
-        // Restore /dev/input/event* nodes wiped by redroid.common.rc early-init & grant Codec2 dma_heap access
+        // Restore /dev/input/event* nodes wiped by redroid.common.rc early-init, bind virtual modem vport
+        // BEFORE vendor.ril-daemon starts so LTE signal bars appear immediately, & grant Codec2 dma_heap access.
+        lines.push("[ -x /vendor/bin/ah_setup_modem.sh ] && /vendor/bin/ah_setup_modem.sh".to_string());
+        lines.push("setprop vendor.qemu.vport.modem /dev/ah_modem".to_string());
         lines.push("chmod 0666 /dev/dma_heap/system 2>/dev/null || true".to_string());
         lines.push("mkdir -p /dev/input".to_string());
         lines.push("for d in /sys/class/input/event*; do n=$(basename \"$d\"); dev=$(cat \"$d/dev\" 2>/dev/null); maj=${dev%:*}; min=${dev#*:}; [ -n \"$maj\" ] && [ ! -e \"/dev/input/$n\" ] && mknod \"/dev/input/$n\" c \"$maj\" \"$min\" && chmod 660 \"/dev/input/$n\"; done".to_string());
@@ -1567,7 +1571,7 @@ pub const GRALLOC_AH_32_MD5: &str = "3dc32f9b826de32604e61f6e0e052c07";
 /// Expected MD5 hash of AndroidHub's open-source kernel `/dev/uinput` touchscreen daemon (`runtime/touch/ah_touchd.c`),
 /// which registers `sec_touchscreen` / `fts_ts` (`INPUT_PROP_DIRECT`, `ABS_MT_PRESSURE`, `ABS_MT_TOUCH_MAJOR/MINOR`)
 /// and streams live finger gestures over QEMU virtio-serial port `ah.touch`.
-pub const AH_TOUCHD_MD5: &str = "8d6d81dd6373bc81cc3fcbc194b876f8";
+pub const AH_TOUCHD_MD5: &str = "b51ee7505d7726d1fea0e52910a66188";
 
 /// Locates staged `ah-touchd` binary under `<vm-pack>/berberis/vendor/bin/ah-touchd`.
 pub fn ah_touchd_pack_path(vm_pack_dir: &Path) -> Option<PathBuf> {
@@ -1866,7 +1870,7 @@ pub fn build_redroid_post_boot_cmd() -> &'static str {
          fi; \
        done; \
      fi; \
-     if [ ! -e /dev/ah_modem ] || [ \"$(getprop init.svc.vendor.ril-daemon 2>/dev/null)\" != 'running' ]; then \
+     if [ ! -e /dev/ah_modem ] || [ \"$(getprop vendor.qemu.vport.modem 2>/dev/null)\" != '/dev/ah_modem' ] || [ \"$(getprop init.svc.vendor.ril-daemon 2>/dev/null)\" != 'running' ]; then \
        [ -x /vendor/bin/ah_setup_modem.sh ] && /vendor/bin/ah_setup_modem.sh; \
        setprop vendor.qemu.vport.modem /dev/ah_modem; \
        setprop ctl.restart vendor.ril-daemon; \
@@ -1989,6 +1993,7 @@ pub fn build_redroid_post_boot_batch_script(
          settings put global transition_animation_scale 0.5 2>/dev/null || true\n\
          settings put global animator_duration_scale 0.5 2>/dev/null || true\n\
          settings put global stay_on_while_plugged_in 3 2>/dev/null || true\n\
+         settings put secure show_ime_with_hard_keyboard 1 2>/dev/null || true\n\
          {proxy_block}\
          {redroid_cmd}\n\
          cat > /data/local/tmp/ah_battery_sim.sh << 'EOF_AH_BATT_OUTER'\n\
@@ -2526,8 +2531,19 @@ mod tests {
 
         let emb = build_scrcpy_args_ex("127.0.0.1:6300", "test ✓", false, true);
         assert!(emb.contains(&"--mouse=disabled".to_string()));
+        assert!(emb.contains(&"--keyboard=disabled".to_string()));
         assert!(emb.contains(&"--window-borderless".to_string()));
         assert!(emb.contains(&"--max-fps=60".to_string()));
+
+        // Verify top-row digits & numpad digits both map directly to Linux KEY_0..KEY_9
+        assert_eq!(phone_frame::win_vk_to_linux_key(0x30, 0), Some(11));
+        assert_eq!(phone_frame::win_vk_to_linux_key(0x60, 0), Some(11));
+        assert_eq!(phone_frame::win_vk_to_linux_key(0x35, 0), Some(6));
+        assert_eq!(phone_frame::win_vk_to_linux_key(0x65, 0), Some(6));
+        assert_eq!(phone_frame::win_vk_to_linux_key(0x39, 0), Some(10));
+        assert_eq!(phone_frame::win_vk_to_linux_key(0x69, 0), Some(10));
+        assert_eq!(phone_frame::ascii_char_to_linux_key('7'), Some((8, false)));
+        assert_eq!(phone_frame::ascii_char_to_linux_key('@'), Some((3, true)));
     }
 
     #[test]
