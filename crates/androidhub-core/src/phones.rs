@@ -505,12 +505,12 @@ fn vendor_ouis_for_preset(preset: &str) -> &'static [&'static str] {
     let low = preset.to_lowercase();
     if low.contains("poco") || low.contains("xiaomi") || low.contains("redmi") {
         &["7c:1d:d9", "64:cc:2e", "9c:99:a0", "f0:b4:29", "28:e3:1f", "50:8f:4c"]
-    } else if low.contains("pixel") || low == "lab-d" {
+    } else if low.contains("pixel") {
         &["3c:5a:b4", "f4:f5:d8", "54:60:09", "d8:6c:63", "a4:77:33"]
     } else if low.contains("oneplus") {
         &["94:65:2d", "c0:ee:fb", "ac:37:43"]
     } else {
-        // Samsung Electronics registered IEEE OUIs (globally-administered, unicast)
+        // Samsung Electronics registered IEEE OUIs (globally-administered, unicast) — covers lab-c (A52 5G) & lab-d (S23 Ultra)
         &["a0:21:95", "c0:bd:d1", "f4:42:8f", "88:32:9b", "5c:49:7d", "d0:22:be", "34:23:ba", "94:35:0a"]
     }
 }
@@ -1319,5 +1319,18 @@ mod tests {
         assert_ne!(p3.boot_epoch_sec, p1.boot_epoch_sec);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vendor_ouis_match_samsung_for_s23_ultra_and_xiaomi_for_poco_f6() {
+        let s23_ouis = vendor_ouis_for_preset("lab-d");
+        assert!(s23_ouis.contains(&"a0:21:95") && s23_ouis.contains(&"94:35:0a"));
+        assert!(!s23_ouis.contains(&"3c:5a:b4"), "lab-d must use Samsung OUI, not Pixel OUI");
+
+        let a52_ouis = vendor_ouis_for_preset("lab-c");
+        assert!(a52_ouis.contains(&"a0:21:95"));
+
+        let poco_ouis = vendor_ouis_for_preset("poco-f6");
+        assert!(poco_ouis.contains(&"7c:1d:d9") && poco_ouis.contains(&"64:cc:2e"));
     }
 }

@@ -81,7 +81,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/phones/{id}/settings", get(get_phone_settings_api).post(set_phone_settings_api))
         .route("/v1/phones/{id}/sms", post(send_phone_sms_api))
         .route("/v1/phones/{id}/files", get(list_phone_files_api).post(manage_phone_files_api))
+        .route("/v1/sync/windows", get(sync_windows_api))
         .route("/v1/sync/arrange", post(sync_arrange_api))
+        .route("/v1/sync/live", get(sync_live_get_api).post(sync_live_set_api))
+        .route("/v1/sync/action", post(sync_action_api))
         .route("/v1/phone-apps", get(list_phone_apps_api))
         .route("/v1/vm/status", get(vm_status_api))
         .route("/v1/vm/reconcile", post(vm_reconcile_api))
@@ -1474,6 +1477,13 @@ struct ArrangeReq {
     columns: Option<i32>,
 }
 
+async fn sync_windows_api() -> impl IntoResponse {
+    let list = tokio::task::spawn_blocking(window_sync::list_phone_windows)
+        .await
+        .unwrap_or_default();
+    (StatusCode::OK, Json(json!({ "windows": list })))
+}
+
 async fn sync_arrange_api(Json(req): Json<ArrangeReq>) -> impl IntoResponse {
     match tokio::task::spawn_blocking(move || {
         window_sync::arrange_phone_windows(req.columns.unwrap_or(3))
@@ -1482,6 +1492,46 @@ async fn sync_arrange_api(Json(req): Json<ArrangeReq>) -> impl IntoResponse {
     .unwrap_or_else(|e| Err(e.to_string()))
     {
         Ok(n) => (StatusCode::OK, Json(json!({ "ok": true, "arranged": n }))),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+    }
+}
+
+async fn sync_live_get_api() -> impl IntoResponse {
+    (StatusCode::OK, Json(json!(phone_frame::get_live_sync_status())))
+}
+
+async fn sync_live_set_api(Json(cfg): Json<phone_frame::LiveSyncConfig>) -> impl IntoResponse {
+    let saved = phone_frame::set_live_sync_config(cfg);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "config": saved,
+            "status": phone_frame::get_live_sync_status(),
+        })),
+    )
+}
+
+#[derive(Deserialize)]
+struct SyncActionReq {
+    phone_ids: Vec<String>,
+    action: String,
+    value: String,
+}
+
+async fn sync_action_api(
+    State(state): State<AppState>,
+    Json(req): Json<SyncActionReq>,
+) -> impl IntoResponse {
+    let total = req.phone_ids.len();
+    let st = state.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        window_sync::execute_sync_action(&st, &req.phone_ids, &req.action, &req.value)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match res {
+        Ok(ok) => (StatusCode::OK, Json(json!({ "ok": true, "succeeded": ok, "total": total }))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
     }
 }

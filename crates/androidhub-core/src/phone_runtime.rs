@@ -1872,22 +1872,24 @@ fn sync_berberis_translator_if_needed(adb_bin: &PathBuf, serial: &str) -> bool {
 /// Builds the post-boot shell command for `qemu-redroid` guests:
 /// 1. Grants world rw on `/dev/dma_heap/system` so 64-bit Codec2 video decoders work for all apps.
 /// 2. Online-grows `/dev/vda` ext4 via a temporary mount point whenever `/data` is smaller than 90%
-///    of the backing sparse `data.qcow2` (110 GiB -> 128 GB retail, 228 GiB -> 256 GB retail).
+///    of the target size (110 GiB -> 128 GB retail, capped safely at 180 GiB -> 256 GB retail so online
+///    resize NEVER crosses Linux 6.6's 48,758,784-block `ext4_flex_group_add` BUG_ON at `fs/ext4/resize.c:549`).
 /// 3. Binds the virtual Cuttlefish AIDL RIL modem and restarts `vendor.ril-daemon` only if needed.
 pub fn build_redroid_post_boot_cmd() -> &'static str {
     "chmod 0666 /dev/dma_heap/system 2>/dev/null || true; \
      DF_KB=$(df -k /data 2>/dev/null | awk 'NR==2{print $2}'); \
      BLK_SEC=$(cat /sys/block/vda/size 2>/dev/null || echo 0); \
-     TGT_KB=$(awk -v s=\"${BLK_SEC:-0}\" 'BEGIN{t=int((s/2)*0.90); if(t<14000000) t=14000000; printf \"%d\", t}'); \
+     TGT_KB=$(awk -v s=\"${BLK_SEC:-0}\" 'BEGIN{kb=s/2; if(kb>188743680) kb=188743680; t=int(kb*0.90); if(t<14000000) t=14000000; printf \"%d\", t}'); \
+     SZ_ARG=$(awk -v s=\"${BLK_SEC:-0}\" 'BEGIN{if(s>377487360) print \"180G\"}'); \
      if [ -x /system/bin/resize2fs ] && [ \"${DF_KB:-0}\" -lt \"$TGT_KB\" ]; then \
        for dev in /dev/vda /dev/block/vda; do \
          if [ -b \"$dev\" ]; then \
            mkdir -p /mnt/ah_grow 2>/dev/null || true; \
            if mount -t ext4 \"$dev\" /mnt/ah_grow 2>/dev/null; then \
-             /system/bin/resize2fs \"$dev\" >/dev/null 2>&1 || true; \
+             /system/bin/resize2fs \"$dev\" $SZ_ARG >/dev/null 2>&1 || true; \
              umount /mnt/ah_grow 2>/dev/null || true; \
            else \
-             /system/bin/resize2fs \"$dev\" >/dev/null 2>&1 || true; \
+             /system/bin/resize2fs \"$dev\" $SZ_ARG >/dev/null 2>&1 || true; \
            fi; \
            rmdir /mnt/ah_grow 2>/dev/null || true; \
            break; \
@@ -2675,7 +2677,8 @@ mod tests {
         assert!(w.contains(&format!("cmd wifi connect-network '{ssid}' wpa2")));
         assert!(w.contains("-r none"));
         assert_eq!(crate::qemu_runner::preset_storage_gib("lab-c"), 110);
-        assert_eq!(crate::qemu_runner::preset_storage_gib("poco-f6"), 210);
+        assert_eq!(crate::qemu_runner::preset_storage_gib("poco-f6"), 180);
+        assert_eq!(crate::qemu_runner::preset_storage_gib("lab-d"), 180);
     }
 
     #[test]

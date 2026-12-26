@@ -952,6 +952,29 @@ fn sync_arrange(columns: Option<i32>) -> Result<usize, String> {
 }
 
 #[tauri::command]
+fn sync_live_get() -> androidhub_core::phone_frame::LiveSyncStatus {
+    androidhub_core::phone_frame::get_live_sync_status()
+}
+
+#[tauri::command]
+fn sync_live_set(
+    enabled: bool,
+    master_serial: String,
+    slave_serials: Vec<String>,
+    humanize: Option<bool>,
+) -> androidhub_core::phone_frame::LiveSyncStatus {
+    let _ = androidhub_core::phone_frame::set_live_sync_config(
+        androidhub_core::phone_frame::LiveSyncConfig {
+            enabled,
+            master_serial,
+            slave_serials,
+            humanize: humanize.unwrap_or(true),
+        },
+    );
+    androidhub_core::phone_frame::get_live_sync_status()
+}
+
+#[tauri::command]
 async fn sync_action(
     state: State<'_, AppState>,
     phone_ids: Vec<String>,
@@ -960,66 +983,7 @@ async fn sync_action(
 ) -> Result<usize, String> {
     let st = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let all_phones = {
-            let conn = st.db.lock().unwrap();
-            phones::list_phones(&conn)?
-        };
-        let mut ok = 0usize;
-        for (idx, p) in all_phones.into_iter().filter(|x| phone_ids.contains(&x.id)).enumerate() {
-            if idx > 0 {
-                // Organic per-device timing jitter (35..135ms) to avoid robotic simultaneous sync patterns
-                let jitter_ms = 35 + ((p.id.bytes().next().unwrap_or(7) as u64 * 17) % 100);
-                std::thread::sleep(std::time::Duration::from_millis(jitter_ms));
-            }
-            if let Ok(serial) = adb::resolve_online_serial(&p.runtime, &p.adb_serial) {
-                let res = match action.as_str() {
-                    "key" => adb::adb_key(&serial, &value),
-                    "text" => adb::adb_text(&serial, &value),
-                    "human-text" => human_touch::human_text(&serial, &value).map(|_| ()),
-                    "open-url" => adb::adb_open_url(&serial, &value),
-                    "tap" => {
-                        let parts: Vec<i32> = value
-                            .split(',')
-                            .filter_map(|v| v.trim().parse().ok())
-                            .collect();
-                        if parts.len() == 2 {
-                            adb::adb_tap(&serial, parts[0], parts[1])
-                        } else {
-                            Err("Tọa độ tap không hợp lệ".into())
-                        }
-                    }
-                    "human-tap" => {
-                        let parts: Vec<i32> = value
-                            .split(',')
-                            .filter_map(|v| v.trim().parse().ok())
-                            .collect();
-                        if parts.len() == 2 {
-                            human_touch::human_tap(&serial, &st.data_root, parts[0], parts[1]).map(|_| ())
-                        } else {
-                            Err("Tọa độ human-tap không hợp lệ".into())
-                        }
-                    }
-                    "human-swipe" => {
-                        let parts: Vec<i32> = value
-                            .split(',')
-                            .filter_map(|v| v.trim().parse().ok())
-                            .collect();
-                        if parts.len() >= 4 {
-                            let dur = parts.get(4).copied().unwrap_or(340) as u32;
-                            human_touch::human_swipe(&serial, &st.data_root, parts[0], parts[1], parts[2], parts[3], dur)
-                                .map(|_| ())
-                        } else {
-                            Err("Tọa độ human-swipe cần x1,y1,x2,y2".into())
-                        }
-                    }
-                    _ => Err("Lệnh không hỗ trợ".into()),
-                };
-                if res.is_ok() {
-                    ok += 1;
-                }
-            }
-        }
-        Ok(ok)
+        window_sync::execute_sync_action(&st, &phone_ids, &action, &value)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1294,6 +1258,8 @@ fn main() {
             phone_app_install_many,
             sync_windows,
             sync_arrange,
+            sync_live_get,
+            sync_live_set,
             sync_action,
             proxies_list,
             proxy_add,

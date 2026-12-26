@@ -80,6 +80,7 @@ export default function App() {
   const [apps, setApps] = useState([]);
   const [adbDevices, setAdbDevices] = useState([]);
   const [windows, setWindows] = useState([]);
+  const [liveSync, setLiveSync] = useState({ enabled: false, master_serial: '', slave_serials: [], humanize: true, active_frames: [] });
   const [vmStatus, setVmStatus] = useState(null);
   const [luksInfo, setLuksInfo] = useState(null);
   const [logs, setLogs] = useState([]);
@@ -131,7 +132,7 @@ export default function App() {
 
   const loadAll = async () => {
     try {
-      const [ph, ps, pr, px, ap, apkList, devs, wins, vm, luks, logRows, ai] = await Promise.all([
+      const [ph, ps, pr, px, ap, apkList, devs, wins, lsync, vm, luks, logRows, ai] = await Promise.all([
         invoke('phones_list'),
         invoke('phone_presets'),
         invoke('profiles_list'),
@@ -140,6 +141,7 @@ export default function App() {
         invoke('phone_apps_list'),
         invoke('adb_devices').catch(() => []),
         invoke('sync_windows').catch(() => []),
+        invoke('sync_live_get').catch(() => ({ enabled: false, master_serial: '', slave_serials: [], humanize: true, active_frames: [] })),
         invoke('vm_environment_status').catch(() => null),
         invoke('vm_luks_status').catch(() => null),
         invoke('logs_list', { limit: 150 }).catch(() => []),
@@ -153,6 +155,7 @@ export default function App() {
       setApps(apkList || []);
       setAdbDevices(devs || []);
       setWindows(wins || []);
+      if (lsync) setLiveSync(lsync);
       setVmStatus(vm);
       setLuksInfo(luks);
       setLogs(logRows || []);
@@ -168,10 +171,14 @@ export default function App() {
 
   const hasBootingPhone = phones.some((p) => p.state === 'booting');
   useEffect(() => {
-    if (tab !== 'phones' && !hasBootingPhone) return;
-    const pollMs = hasBootingPhone ? 750 : 3000;
+    if (tab !== 'phones' && tab !== 'sync' && !hasBootingPhone) return;
+    const pollMs = hasBootingPhone ? 750 : 2500;
     const interval = setInterval(() => {
       invoke('phones_list').then(setPhones).catch(() => {});
+      if (tab === 'sync') {
+        invoke('sync_windows').then((w) => setWindows(w || [])).catch(() => {});
+        invoke('sync_live_get').then((ls) => ls && setLiveSync(ls)).catch(() => {});
+      }
     }, pollMs);
     return () => clearInterval(interval);
   }, [tab, hasBootingPhone]);
@@ -588,12 +595,33 @@ export default function App() {
     }
   };
 
-  // Window Sync
+  // Window Sync & Real-Time Live Mirror Sync
   const handleArrangeWindows = async (cols = 3) => {
     try {
       const n = await invoke('sync_arrange', { columns: cols });
-      notify('success', n > 0 ? `Đã xếp lưới ${n} cửa sổ.` : 'Không có cửa sổ Emulator/scrcpy nào đang mở.');
+      notify('success', n > 0 ? `Đã xếp lưới ${n} cửa sổ đúng tỷ lệ.` : 'Không có cửa sổ AndroidHub nào đang mở.');
       await loadAll();
+    } catch (err) {
+      notify('error', String(err));
+    }
+  };
+
+  const handleSetLiveSync = async (cfg) => {
+    try {
+      const next = await invoke('sync_live_set', {
+        enabled: cfg.enabled,
+        masterSerial: cfg.master_serial,
+        slaveSerials: cfg.slave_serials,
+        humanize: cfg.humanize,
+      });
+      setLiveSync(next);
+      notify(
+        'success',
+        next.enabled
+          ? `Đã bật đồng bộ trực tiếp → ${next.slave_serials.length} máy phụ.`
+          : 'Đã tắt đồng bộ trực tiếp.'
+      );
+      invoke('sync_windows').then((w) => setWindows(w || [])).catch(() => {});
     } catch (err) {
       notify('error', String(err));
     }
@@ -807,6 +835,8 @@ export default function App() {
             selectedIds={selectedIds}
             setSelectedIds={setSelectedIds}
             windows={windows}
+            liveSync={liveSync}
+            onSetLiveSync={handleSetLiveSync}
             onRefreshWindows={loadAll}
             onArrange={handleArrangeWindows}
             onSyncAction={handleSyncAction}

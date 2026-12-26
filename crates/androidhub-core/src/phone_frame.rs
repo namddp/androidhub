@@ -14,12 +14,151 @@
 
 use crate::adb;
 use crate::phone_toolbar::{self, ToolbarAction, TOOLBAR_COLLAPSED_WIDTH, TOOLBAR_WIDTH};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Real-time Master -> Slaves live mirror sync configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveSyncConfig {
+    pub enabled: bool,
+    pub master_serial: String,
+    pub slave_serials: Vec<String>,
+    pub humanize: bool,
+}
+
+impl Default for LiveSyncConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            master_serial: String::new(),
+            slave_serials: Vec::new(),
+            humanize: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveSyncStatus {
+    pub enabled: bool,
+    pub master_serial: String,
+    pub slave_serials: Vec<String>,
+    pub humanize: bool,
+    pub active_frames: Vec<String>,
+}
+
+fn live_sync_store() -> &'static Mutex<LiveSyncConfig> {
+    static STORE: OnceLock<Mutex<LiveSyncConfig>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(LiveSyncConfig::default()))
+}
+
+pub fn get_live_sync_config() -> LiveSyncConfig {
+    live_sync_store().lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+pub fn set_live_sync_config(mut cfg: LiveSyncConfig) -> LiveSyncConfig {
+    cfg.master_serial = cfg.master_serial.trim().to_string();
+    let mut dedup: Vec<String> = Vec::new();
+    for s in cfg.slave_serials.into_iter() {
+        let t = s.trim().to_string();
+        if !t.is_empty() && t != cfg.master_serial && !dedup.contains(&t) {
+            dedup.push(t);
+        }
+    }
+    cfg.slave_serials = dedup;
+    if cfg.master_serial.is_empty() || cfg.slave_serials.is_empty() {
+        cfg.enabled = false;
+    }
+    if let Ok(mut g) = live_sync_store().lock() {
+        *g = cfg.clone();
+    }
+    cfg
+}
+
+pub fn get_live_sync_status() -> LiveSyncStatus {
+    let cfg = get_live_sync_config();
+    LiveSyncStatus {
+        enabled: cfg.enabled,
+        master_serial: cfg.master_serial,
+        slave_serials: cfg.slave_serials,
+        humanize: cfg.humanize,
+        active_frames: list_active_frame_serials(),
+    }
+}
+
+fn live_sync_role(serial: Option<&str>) -> Option<bool> {
+    let s = serial?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let g = live_sync_store().try_lock().ok()?;
+    if !g.enabled {
+        return None;
+    }
+    if g.master_serial == s {
+        Some(true)
+    } else if g.slave_serials.iter().any(|x| x == s) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn get_or_spawn_touch_writer(port: u16) -> mpsc::Sender<String> {
+    static WRITERS: OnceLock<Mutex<HashMap<u16, mpsc::Sender<String>>>> = OnceLock::new();
+    let map = WRITERS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = map.lock().unwrap();
+    if let Some(tx) = g.get(&port) {
+        return tx.clone();
+    }
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        while let Ok(line) = rx.recv() {
+            let _ = send_touch_line(port, &line);
+        }
+        let _ = send_touch_line(port, "R");
+    });
+    g.insert(port, tx.clone());
+    tx
+}
+
+/// Resolves active live-sync slave touch writers + humanize flag when `master_serial` is the active Master.
+fn resolve_live_sync_slaves(master_serial: &str) -> (bool, Vec<(String, mpsc::Sender<String>)>) {
+    if master_serial.is_empty() {
+        return (false, Vec::new());
+    }
+    let Ok(cfg) = live_sync_store().try_lock() else {
+        return (false, Vec::new());
+    };
+    if !cfg.enabled || cfg.master_serial != master_serial || cfg.slave_serials.is_empty() {
+        return (false, Vec::new());
+    }
+    let humanize = cfg.humanize;
+    let slaves = cfg.slave_serials.clone();
+    drop(cfg);
+
+    let mut out = Vec::with_capacity(slaves.len());
+    for s in slaves {
+        if let Some(tp) = touch_port_from_serial(&s) {
+            out.push((s, get_or_spawn_touch_writer(tp)));
+        }
+    }
+    (humanize, out)
+}
+
+fn broadcast_line_to_slaves(master_serial: Option<&str>, line: &str) {
+    let Some(ms) = master_serial else {
+        return;
+    };
+    let (_, slaves) = resolve_live_sync_slaves(ms);
+    for (_, tx) in slaves {
+        let _ = tx.send(line.to_string());
+    }
+}
 
 /// Extracts the deterministic `ah.touch` TCP port (`34100..34299`) for a `qemu-redroid` serial (`127.0.0.1:6300..6499`).
 pub fn touch_port_from_serial(serial: &str) -> Option<u16> {
@@ -303,7 +442,6 @@ impl PhoneFrameHandle {
 #[cfg(windows)]
 mod win_frame {
     use super::*;
-    use std::sync::mpsc;
     use windows::core::{BOOL, PCWSTR};
     use windows::Win32::Foundation::{
         COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -357,14 +495,24 @@ mod win_frame {
     struct ActiveFrameEntry {
         frame_hwnd: isize,
         child_hwnd: isize,
+        serial: String,
         toolbar_w: Arc<AtomicI32>,
         tx: mpsc::Sender<String>,
+    }
+
+    struct SlaveDragTarget {
+        tx: mpsc::Sender<String>,
+        ox: i32,
+        oy: i32,
+        seed: u32,
     }
 
     struct DragState {
         frame_hwnd: isize,
         toolbar_w: Arc<AtomicI32>,
         tx: mpsc::Sender<String>,
+        slaves: Vec<SlaveDragTarget>,
+        humanize_slaves: bool,
         pinch_mode: bool,
         start_x: i32,
         start_y: i32,
@@ -578,6 +726,27 @@ mod win_frame {
                                     .tx
                                     .send(format!("M 1 {mx} {my} {} {} {}", press - 3, maj - 1, minv));
                             }
+                            // Real-time mirror to active Slave devices with independent organic physics
+                            for sl in drag.slaves.iter_mut() {
+                                let (jx, jy) = if drag.humanize_slaves {
+                                    (rand_i32(&mut sl.seed, -1, 1), rand_i32(&mut sl.seed, -1, 1))
+                                } else {
+                                    (0, 0)
+                                };
+                                let sx = (nx + sl.ox + jx).clamp(0, 4095);
+                                let sy = (ny + sl.oy + jy).clamp(0, 4095);
+                                let sp = (rand_i32(&mut sl.seed, 90, 115) - speed_drop).clamp(50, 145);
+                                let sm = (rand_i32(&mut sl.seed, 30, 39) - speed_drop / 3).clamp(20, 48);
+                                let sn = (sm - rand_i32(&mut sl.seed, 5, 9)).clamp(14, sm);
+                                let _ = sl.tx.send(format!("M 0 {sx} {sy} {sp} {sm} {sn}"));
+                                if drag.pinch_mode {
+                                    let smx = (4095 - sx).clamp(0, 4095);
+                                    let smy = (4095 - sy).clamp(0, 4095);
+                                    let _ = sl
+                                        .tx
+                                        .send(format!("M 1 {smx} {smy} {} {} {}", sp - 3, sm - 1, sn));
+                                }
+                            }
                             drag.moved_dist = drag.moved_dist.saturating_add(dx + dy);
                             drag.last_x = nx;
                             drag.last_y = ny;
@@ -617,6 +786,13 @@ mod win_frame {
                         let bn = (drag.last_min + rand_i32(&mut drag.seed, 1, 3)).clamp(16, bm);
                         let _ = drag.tx.send(format!("M 0 {rx} {ry} {bp} {bm} {bn}"));
                         let _ = drag.tx.send("U 0 1".to_string());
+                        for sl in drag.slaves.iter_mut() {
+                            let srx = (drag.last_x + sl.ox + rand_i32(&mut sl.seed, -2, 2)).clamp(0, 4095);
+                            let sry = (drag.last_y + sl.oy + rand_i32(&mut sl.seed, -2, 2)).clamp(0, 4095);
+                            let sbp = (bp + rand_i32(&mut sl.seed, -6, 6)).clamp(65, 165);
+                            let _ = sl.tx.send(format!("M 0 {srx} {sry} {sbp} {bm} {bn}"));
+                            let _ = sl.tx.send("U 0 1".to_string());
+                        }
                     } else {
                         // Real swipe/fling: flush exact final point + velocity lift-off projection, ZERO brake!
                         let (vx, vy) = drag.release_velocity(now);
@@ -628,16 +804,35 @@ mod win_frame {
                             let fm = ((drag.last_maj * 86) / 100).clamp(18, 46);
                             let fn_ = ((drag.last_min * 86) / 100).clamp(14, fm);
                             let _ = drag.tx.send(format!("M 0 {fx} {fy} {fp} {fm} {fn_}"));
+                            for sl in drag.slaves.iter_mut() {
+                                let sfx = (fx + sl.ox).clamp(0, 4095);
+                                let sfy = (fy + sl.oy).clamp(0, 4095);
+                                let _ = sl.tx.send(format!("M 0 {sfx} {sfy} {fp} {fm} {fn_}"));
+                            }
                         } else {
                             let _ = drag.tx.send(format!(
                                 "M 0 {} {} {} {} {}",
                                 drag.last_x, drag.last_y, drag.last_press, drag.last_maj, drag.last_min
                             ));
+                            for sl in drag.slaves.iter_mut() {
+                                let sx = (drag.last_x + sl.ox).clamp(0, 4095);
+                                let sy = (drag.last_y + sl.oy).clamp(0, 4095);
+                                let _ = sl.tx.send(format!(
+                                    "M 0 {sx} {sy} {} {} {}",
+                                    drag.last_press, drag.last_maj, drag.last_min
+                                ));
+                            }
                         }
                         let _ = drag.tx.send("U 0 0".to_string());
+                        for sl in drag.slaves.iter() {
+                            let _ = sl.tx.send("U 0 0".to_string());
+                        }
                     }
                     if drag.pinch_mode {
                         let _ = drag.tx.send("U 1 0".to_string());
+                        for sl in drag.slaves.iter() {
+                            let _ = sl.tx.send("U 1 0".to_string());
+                        }
                     }
                     return LRESULT(1);
                 }
@@ -681,10 +876,39 @@ mod win_frame {
                         }
                         let now = Instant::now();
                         let seed = next_rand(&mut reg.rng);
+                        let (humanize_slaves, raw_slaves) = resolve_live_sync_slaves(&entry.serial);
+                        let mut slaves = Vec::with_capacity(raw_slaves.len());
+                        for (_, stx) in raw_slaves {
+                            let mut s_seed = next_rand(&mut reg.rng);
+                            let (ox, oy) = if humanize_slaves {
+                                (rand_i32(&mut s_seed, -10, 10), rand_i32(&mut s_seed, -10, 10))
+                            } else {
+                                (0, 0)
+                            };
+                            let sx = (nx + ox).clamp(0, 4095);
+                            let sy = (ny + oy).clamp(0, 4095);
+                            let sp = rand_i32(&mut s_seed, 74, 104);
+                            let sm = rand_i32(&mut s_seed, 29, 39);
+                            let sn = (sm - rand_i32(&mut s_seed, 5, 9)).clamp(16, sm);
+                            let _ = stx.send(format!("D 0 {sx} {sy} {sp} {sm} {sn}"));
+                            if ctrl_down {
+                                let smx = (4095 - sx).clamp(0, 4095);
+                                let smy = (4095 - sy).clamp(0, 4095);
+                                let _ = stx.send(format!("D 1 {smx} {smy} {} {} {}", sp - 4, sm - 2, sn));
+                            }
+                            slaves.push(SlaveDragTarget {
+                                tx: stx,
+                                ox,
+                                oy,
+                                seed: s_seed,
+                            });
+                        }
                         reg.drag = Some(DragState {
                             frame_hwnd: entry.frame_hwnd,
                             toolbar_w: entry.toolbar_w.clone(),
                             tx: entry.tx.clone(),
+                            slaves,
+                            humanize_slaves,
                             pinch_mode: ctrl_down,
                             start_x: nx,
                             start_y: ny,
@@ -704,11 +928,13 @@ mod win_frame {
                     WM_RBUTTONDOWN => {
                         // Right-click = instant hardware Android Back (KEY_BACK = 158)
                         let _ = entry.tx.send("K 158".to_string());
+                        broadcast_line_to_slaves(Some(&entry.serial), "K 158");
                         return LRESULT(1);
                     }
                     WM_MBUTTONDOWN => {
                         // Middle-click = instant hardware Android Home (KEY_HOME = 172)
                         let _ = entry.tx.send("K 172".to_string());
+                        broadcast_line_to_slaves(Some(&entry.serial), "K 172");
                         return LRESULT(1);
                     }
                     WM_MOUSEWHEEL => {
@@ -731,14 +957,24 @@ mod win_frame {
                             } else {
                                 rand_i32(&mut reg.rng, 145, 185)
                             };
-                            if delta < 0 {
-                                // Wheel down -> flick thumb UP (scroll down / next TikTok video)
-                                let dy = -(base_dist + jitter);
+                            if delta != 0 {
+                                let sign = if delta < 0 { -1 } else { 1 };
+                                let dy = sign * (base_dist + jitter);
                                 let _ = entry.tx.send(format!("W {cx} {cy} {dy} {dur}"));
-                            } else if delta > 0 {
-                                // Wheel up -> flick thumb DOWN (scroll up / previous video)
-                                let dy = base_dist + jitter;
-                                let _ = entry.tx.send(format!("W {cx} {cy} {dy} {dur}"));
+                                let (humanize, slaves) = resolve_live_sync_slaves(&entry.serial);
+                                for (_, stx) in slaves {
+                                    let (scx, scy, sdy, sdur) = if humanize {
+                                        (
+                                            (cx + rand_i32(&mut reg.rng, -45, 45)).clamp(750, 3350),
+                                            (cy + rand_i32(&mut reg.rng, -45, 45)).clamp(1200, 2900),
+                                            sign * (base_dist + rand_i32(&mut reg.rng, -75, 75)),
+                                            (dur + rand_i32(&mut reg.rng, -15, 18)).clamp(100, 220),
+                                        )
+                                    } else {
+                                        (cx, cy, dy, dur)
+                                    };
+                                    let _ = stx.send(format!("W {scx} {scy} {sdy} {sdur}"));
+                                }
                             }
                         }
                         return LRESULT(1);
@@ -774,17 +1010,6 @@ mod win_frame {
                 let _ = UnhookWindowsHookEx(hook);
             });
         });
-    }
-
-    fn spawn_touch_writer(port: u16) -> mpsc::Sender<String> {
-        let (tx, rx) = mpsc::channel::<String>();
-        std::thread::spawn(move || {
-            while let Ok(line) = rx.recv() {
-                let _ = send_touch_line(port, &line);
-            }
-            let _ = send_touch_line(port, "R");
-        });
-        tx
     }
 
     fn find_visible_window_for_pid(pid: u32) -> Option<HWND> {
@@ -904,6 +1129,11 @@ mod win_frame {
             }
             None
         });
+        let base_title = match live_sync_role(st.serial.as_deref()) {
+            Some(true) => format!("⚡ [CHÍNH] {}", st.ready_title),
+            Some(false) => format!("⇄ [ĐỒNG BỘ] {}", st.ready_title),
+            None => st.ready_title.clone(),
+        };
         let desired = if let Some(msg) = flash_text {
             format!("{} • {}", st.name, msg)
         } else if let Some(btn) = st.hovered_btn {
@@ -913,7 +1143,7 @@ mod win_frame {
                 btn.tooltip(st.pinned, st.muted, st.collapsed)
             )
         } else {
-            st.ready_title.clone()
+            base_title
         };
         if desired != st.last_title_text {
             st.last_title_text = desired.clone();
@@ -993,25 +1223,37 @@ mod win_frame {
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
 
-    fn paste_clipboard_via_kbd(tx: &mpsc::Sender<String>) -> bool {
+    fn paste_clipboard_via_kbd(tx: &mpsc::Sender<String>, extra_slaves: Vec<mpsc::Sender<String>>) -> bool {
         let clip = unsafe { read_windows_clipboard_text() };
         let Some(clip) = clip else {
             return false;
         };
-        let tx_paste = tx.clone();
+        let mut all_tx = Vec::with_capacity(1 + extra_slaves.len());
+        all_tx.push(tx.clone());
+        all_tx.extend(extra_slaves);
         std::thread::spawn(move || {
-            let _ = tx_paste.send("KU 29".to_string());
-            let _ = tx_paste.send("KU 97".to_string());
+            for t in &all_tx {
+                let _ = t.send("KU 29".to_string());
+                let _ = t.send("KU 97".to_string());
+            }
             for ch in clip.chars().take(512) {
                 if let Some((code, shift)) = ascii_char_to_linux_key(ch) {
                     if shift {
-                        let _ = tx_paste.send("KD 42".to_string());
+                        for t in &all_tx {
+                            let _ = t.send("KD 42".to_string());
+                        }
                     }
-                    let _ = tx_paste.send(format!("KD {code}"));
+                    for t in &all_tx {
+                        let _ = t.send(format!("KD {code}"));
+                    }
                     std::thread::sleep(Duration::from_millis(6));
-                    let _ = tx_paste.send(format!("KU {code}"));
+                    for t in &all_tx {
+                        let _ = t.send(format!("KU {code}"));
+                    }
                     if shift {
-                        let _ = tx_paste.send("KU 42".to_string());
+                        for t in &all_tx {
+                            let _ = t.send("KU 42".to_string());
+                        }
                     }
                     std::thread::sleep(Duration::from_millis(6));
                 }
@@ -1174,6 +1416,7 @@ mod win_frame {
             ToolbarAction::VolumeUp => {
                 if let Some(ref tx) = st.touch_tx {
                     let _ = tx.send("K 115".to_string());
+                    broadcast_line_to_slaves(st.serial.as_deref(), "K 115");
                 } else if let Some(ser) = serial_opt {
                     std::thread::spawn(move || {
                         let _ = adb::adb_shell_timeout(&ser, &["input", "keyevent", "24"], 5);
@@ -1185,6 +1428,7 @@ mod win_frame {
             ToolbarAction::VolumeDown => {
                 if let Some(ref tx) = st.touch_tx {
                     let _ = tx.send("K 114".to_string());
+                    broadcast_line_to_slaves(st.serial.as_deref(), "K 114");
                 } else if let Some(ser) = serial_opt {
                     std::thread::spawn(move || {
                         let _ = adb::adb_shell_timeout(&ser, &["input", "keyevent", "25"], 5);
@@ -1251,7 +1495,12 @@ mod win_frame {
                     }
                     phone_toolbar::win_bar::MENU_PASTE_CLIPBOARD => {
                         if let Some(ref tx) = st.touch_tx {
-                            if paste_clipboard_via_kbd(tx) {
+                            let extra: Vec<mpsc::Sender<String>> = st
+                                .serial
+                                .as_deref()
+                                .map(|ms| resolve_live_sync_slaves(ms).1.into_iter().map(|(_, t)| t).collect())
+                                .unwrap_or_default();
+                            if paste_clipboard_via_kbd(tx, extra) {
                                 set_flash_status(&flash, "Đã dán từ Clipboard ✓");
                             } else {
                                 set_flash_status(&flash, "Clipboard đang trống");
@@ -1273,6 +1522,7 @@ mod win_frame {
             ToolbarAction::Back => {
                 if let Some(ref tx) = st.touch_tx {
                     let _ = tx.send("K 158".to_string());
+                    broadcast_line_to_slaves(st.serial.as_deref(), "K 158");
                 } else if let Some(ser) = serial_opt {
                     std::thread::spawn(move || {
                         let _ = adb::adb_shell_timeout(&ser, &["input", "keyevent", "4"], 5);
@@ -1282,6 +1532,7 @@ mod win_frame {
             ToolbarAction::Home => {
                 if let Some(ref tx) = st.touch_tx {
                     let _ = tx.send("K 172".to_string());
+                    broadcast_line_to_slaves(st.serial.as_deref(), "K 172");
                 } else if let Some(ser) = serial_opt {
                     std::thread::spawn(move || {
                         let _ = adb::adb_shell_timeout(&ser, &["input", "keyevent", "3"], 5);
@@ -1290,9 +1541,19 @@ mod win_frame {
             }
             ToolbarAction::Recents => {
                 if let Some(ser) = serial_opt {
+                    let slave_serials: Vec<String> = resolve_live_sync_slaves(&ser)
+                        .1
+                        .into_iter()
+                        .map(|(s, _)| s)
+                        .collect();
                     std::thread::spawn(move || {
                         let _ = adb::adb_shell_timeout(&ser, &["input", "keyevent", "187"], 5);
                     });
+                    for ss in slave_serials {
+                        std::thread::spawn(move || {
+                            let _ = adb::adb_shell_timeout(&ss, &["input", "keyevent", "187"], 5);
+                        });
+                    }
                 }
             }
         }
@@ -1716,6 +1977,7 @@ mod win_frame {
                     let st = &*ptr;
                     if let Some(ref tx) = st.touch_tx {
                         let _ = tx.send("KR".to_string());
+                        broadcast_line_to_slaves(st.serial.as_deref(), "KR");
                     }
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1731,12 +1993,21 @@ mod win_frame {
                         return LRESULT(0);
                     }
                     if let Some(ref tx) = st.touch_tx {
-                        // Ctrl+V -> paste Windows clipboard text cleanly via Keyboard K380
-                        if vk == 0x56 && ctrl_down && msg == WM_KEYDOWN && paste_clipboard_via_kbd(tx) {
-                            return LRESULT(0);
+                        // Ctrl+V -> paste Windows clipboard text cleanly via Keyboard K380 (+ mirror to Slaves!)
+                        if vk == 0x56 && ctrl_down && msg == WM_KEYDOWN {
+                            let extra: Vec<mpsc::Sender<String>> = st
+                                .serial
+                                .as_deref()
+                                .map(|ms| resolve_live_sync_slaves(ms).1.into_iter().map(|(_, t)| t).collect())
+                                .unwrap_or_default();
+                            if paste_clipboard_via_kbd(tx, extra) {
+                                return LRESULT(0);
+                            }
                         }
                         if let Some(linux_code) = win_vk_to_linux_key(vk, lparam.0) {
-                            let _ = tx.send(format!("KD {linux_code}"));
+                            let line = format!("KD {linux_code}");
+                            let _ = tx.send(line.clone());
+                            broadcast_line_to_slaves(st.serial.as_deref(), &line);
                             return LRESULT(0);
                         }
                     }
@@ -1749,7 +2020,9 @@ mod win_frame {
                     if let Some(ref tx) = st.touch_tx {
                         let vk = wparam.0 as u32;
                         if let Some(linux_code) = win_vk_to_linux_key(vk, lparam.0) {
-                            let _ = tx.send(format!("KU {linux_code}"));
+                            let line = format!("KU {linux_code}");
+                            let _ = tx.send(line.clone());
+                            broadcast_line_to_slaves(st.serial.as_deref(), &line);
                             return LRESULT(0);
                         }
                     }
@@ -2062,12 +2335,13 @@ mod win_frame {
 
                             st.embedded_child = Some(child_hwnd);
                             st.embedded_pid = Some(scrcpy_pid);
+                            let ser_str = serial_opt.clone().unwrap_or_default();
                             st.serial = serial_opt;
                             st.touch_port = touch_port;
 
                             if let Some(tp) = touch_port {
                                 ensure_global_mouse_hook();
-                                let tx = spawn_touch_writer(tp);
+                                let tx = get_or_spawn_touch_writer(tp);
                                 st.touch_tx = Some(tx.clone());
                                 if let Ok(mut reg) = hook_registry().lock() {
                                     let raw = hwnd.0 as isize;
@@ -2075,6 +2349,7 @@ mod win_frame {
                                     reg.frames.push(ActiveFrameEntry {
                                         frame_hwnd: raw,
                                         child_hwnd: child_hwnd.0 as isize,
+                                        serial: ser_str,
                                         toolbar_w: toolbar_w_shared.clone(),
                                         tx,
                                     });
@@ -2106,6 +2381,28 @@ mod win_frame {
 
         handle
     }
+    pub fn list_active_frame_serials_win() -> Vec<String> {
+        hook_registry()
+            .lock()
+            .map(|reg| {
+                reg.frames
+                    .iter()
+                    .filter(|e| !e.serial.is_empty())
+                    .map(|e| e.serial.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(windows)]
+pub fn list_active_frame_serials() -> Vec<String> {
+    win_frame::list_active_frame_serials_win()
+}
+
+#[cfg(not(windows))]
+pub fn list_active_frame_serials() -> Vec<String> {
+    Vec::new()
 }
 
 #[cfg(windows)]

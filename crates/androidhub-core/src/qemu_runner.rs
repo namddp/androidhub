@@ -509,11 +509,14 @@ pub fn spawn_modem_sim(data_root: &Path, phone_id: &str, modem_port: u16) -> Opt
 /// Returns the sparse virtual `data.qcow2` size (GiB) so Settings -> Storage reports authentic retail flash
 /// (with `/system` statfs isolated to 2.4 GB via read-only overlay so `/system + /data` is never double-counted):
 /// - `110` GiB (~108 GiB usable ext4; `116 GB + 2.4 GB = 118.4 GB <= 128 GB`) -> **`128 GB`** (~17 GB System)
-/// - `210` GiB (~207 GiB usable ext4; `222 GB + 2.4 GB = 224.4 GB <= 256 GB`) -> **`256 GB`** (~43 GB System)
+/// - `180` GiB (~177 GiB usable ext4; `190 GB + 2.4 GB = 192.4 GB <= 256 GB`) -> **`256 GB`**
+///   Note: `180 GiB` (47,185,920 4K blocks) stays safely below Linux 6.6's 48,758,784-block (~186 GiB)
+///   online `resize_inode` -> `meta_bg` transition cliff (`fs/ext4/resize.c:549` kernel BUG) when growing
+///   the 4 GiB base `data-template.img` online on first boot.
 pub fn preset_storage_gib(preset: &str) -> u64 {
     match preset {
         "galaxy-s23-ultra" | "galaxy-s24-ultra" | "s23-ultra" | "s24-ultra" | "poco-f6"
-        | "xiaomi-14" | "oneplus-12" | "pixel-8-pro" | "lab-d" => 210,
+        | "xiaomi-14" | "oneplus-12" | "pixel-8-pro" | "lab-d" => 180,
         _ => 110,
     }
 }
