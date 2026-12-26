@@ -448,38 +448,42 @@ mod win_frame {
     };
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
-        CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-        FillRect, InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER,
-        DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FONT_CHARSET, FONT_CLIP_PRECISION,
-        FONT_OUTPUT_PRECISION, FONT_QUALITY, HGDIOBJ, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+        BeginPaint, BitBlt, ClientToScreen, CreateBitmap, CreateCompatibleBitmap,
+        CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC,
+        DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetDeviceCaps, InvalidateRect,
+        ReleaseDC, RoundRect, ScreenToClient, SelectObject, SetBkMode, SetTextColor, BITMAPINFO,
+        BITMAPV5HEADER, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+        FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, HGDIOBJ,
+        LOGPIXELSX, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
     };
     use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
+        EnableWindow, GetAsyncKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+        VK_CONTROL,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AdjustWindowRectEx, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
-        DispatchMessageW, EnumWindows, GetClientRect, GetWindowLongPtrW, GetWindowRect,
-        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, LoadImageW,
-        PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
-        SetForegroundWindow, SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos,
-        SetWindowTextW, SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TranslateMessage,
-        UnhookWindowsHookEx, WindowFromPoint, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, HHOOK, HICON,
-        HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE,
-        LR_LOADFROMFILE, MSG, MSLLHOOKSTRUCT, PM_REMOVE, SPI_GETWORKAREA, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOW,
-        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY,
-        WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT, WM_RBUTTONDOWN,
-        WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
-        WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
-        WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+        AdjustWindowRectEx, CallNextHookEx, CreateIconIndirect, CreateWindowExW, DefWindowProcW,
+        DestroyIcon, DestroyWindow, DispatchMessageW, EnumWindows, GetClientRect, GetCursorPos,
+        GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+        IsWindowVisible, LoadCursorW, LoadImageW, PeekMessageW, PostMessageW, PostQuitMessage,
+        RegisterClassW, SetCursor, SetForegroundWindow, SetParent, SetTimer, SetWindowLongPtrW,
+        SetWindowPos, SetWindowTextW, SetWindowsHookExW, ShowWindow, SystemParametersInfoW,
+        TranslateMessage, UnhookWindowsHookEx, WindowFromPoint, GWLP_USERDATA, GWL_EXSTYLE,
+        GWL_STYLE, HCURSOR, HHOOK, HICON, HWND_NOTOPMOST, HWND_TOPMOST, ICONINFO, IDC_ARROW,
+        IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MSG, MSLLHOOKSTRUCT, PM_REMOVE,
+        SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SWP_SHOWWINDOW, SW_SHOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WH_MOUSE_LL, WM_APP,
+        WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT,
+        WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+        WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MAXIMIZEBOX,
+        WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
     };
 
     const WM_APP_FOCUS_CHILD: u32 = WM_APP + 11;
+    const WM_APP_TOUCH_STATE: u32 = WM_APP + 12;
     const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
     // Exact 9:20 phone viewport (297x660) + right QTV-style sidebar (48px) = 345x660 client area
     const DEFAULT_SCREEN_W: i32 = 297;
@@ -777,7 +781,7 @@ mod win_frame {
                     }
                     let total_span = (drag.last_x - drag.start_x).abs()
                         + (drag.last_y - drag.start_y).abs();
-                    if drag.moved_dist < 42 && total_span < 36 {
+                    if drag.moved_dist < 56 && total_span < 48 {
                         // Crisp human tap: organic 1-frame finger pad micro-roll & bloom, then clean lift
                         let rx = (drag.last_x + rand_i32(&mut drag.seed, -2, 2)).clamp(0, 4095);
                         let ry = (drag.last_y + rand_i32(&mut drag.seed, -2, 2)).clamp(0, 4095);
@@ -834,6 +838,7 @@ mod win_frame {
                             let _ = sl.tx.send("U 1 0".to_string());
                         }
                     }
+                    let _ = PostMessageW(Some(fhwnd), WM_APP_TOUCH_STATE, WPARAM(0), LPARAM(0));
                     return LRESULT(1);
                 }
                 return CallNextHookEx(None, code, wparam, lparam);
@@ -860,6 +865,7 @@ mod win_frame {
                 match msg {
                     WM_LBUTTONDOWN => {
                         let _ = PostMessageW(Some(fhwnd), WM_APP_FOCUS_CHILD, WPARAM(0), LPARAM(0));
+                        let _ = PostMessageW(Some(fhwnd), WM_APP_TOUCH_STATE, WPARAM(1), LPARAM(0));
                         let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                         let press = rand_i32(&mut reg.rng, 74, 102);
                         let maj = rand_i32(&mut reg.rng, 29, 39);
@@ -1087,7 +1093,124 @@ mod win_frame {
         rotated_landscape: bool,
         collapsed: bool,
         tracking_leave: bool,
+        touch_pressing: bool,
+        touch_cursor: Option<HCURSOR>,
+        touch_cursor_pressed: Option<HCURSOR>,
         toolbar_w_shared: Arc<AtomicI32>,
+    }
+
+    /// Creates a 4x4 supersampled translucent circular fingertip touch cursor matching QTV Hub's
+    /// exact 6-ring concentric geometry (`26px @ 96 DPI`, centered hotspot).
+    unsafe fn create_qtv_touch_cursor(pressed: bool) -> Option<HCURSOR> {
+        let screen_dc = GetDC(None);
+        let dpi = if !screen_dc.is_invalid() {
+            let d = GetDeviceCaps(Some(screen_dc), LOGPIXELSX);
+            let _ = ReleaseDC(None, screen_dc);
+            if d > 0 { d } else { 96 }
+        } else {
+            96
+        };
+        let sz = (((dpi as f32) * 26.0 / 96.0) + 0.5) as i32;
+        let sz = sz.clamp(20, 96);
+        let pixels = super::render_qtv_touch_cursor_bgra(sz, pressed);
+
+        let mut bi = BITMAPV5HEADER::default();
+        bi.bV5Size = std::mem::size_of::<BITMAPV5HEADER>() as u32;
+        bi.bV5Width = sz;
+        bi.bV5Height = -sz;
+        bi.bV5Planes = 1;
+        bi.bV5BitCount = 32;
+        bi.bV5Compression = windows::Win32::Graphics::Gdi::BI_COMPRESSION(3); // BI_BITFIELDS
+        bi.bV5RedMask = 0x00FF0000;
+        bi.bV5GreenMask = 0x0000FF00;
+        bi.bV5BlueMask = 0x000000FF;
+        bi.bV5AlphaMask = 0xFF000000;
+
+        let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let dc = GetDC(None);
+        let hbm_color = CreateDIBSection(
+            Some(dc),
+            &bi as *const BITMAPV5HEADER as *const BITMAPINFO,
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            None,
+            0,
+        );
+        let _ = ReleaseDC(None, dc);
+        let Ok(hbm_color) = hbm_color else {
+            return None;
+        };
+        if bits_ptr.is_null() {
+            let _ = DeleteObject(HGDIOBJ(hbm_color.0));
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits_ptr as *mut u32, pixels.len());
+
+        let hbm_mask = CreateBitmap(sz, sz, 1, 1, None);
+        if hbm_mask.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(hbm_color.0));
+            return None;
+        }
+        let ii = ICONINFO {
+            fIcon: BOOL(0),
+            xHotspot: (sz / 2) as u32,
+            yHotspot: (sz / 2) as u32,
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+        let icon = CreateIconIndirect(&ii).ok();
+        let _ = DeleteObject(HGDIOBJ(hbm_mask.0));
+        let _ = DeleteObject(HGDIOBJ(hbm_color.0));
+        icon.map(|ic| HCURSOR(ic.0))
+    }
+
+    unsafe fn apply_frame_cursor(hwnd: HWND, st: &mut FrameWndState) -> bool {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() || !ScreenToClient(hwnd, &mut pt).as_bool() {
+            return false;
+        }
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc).is_err() {
+            return false;
+        }
+        let cw = (rc.right - rc.left).max(1);
+        let ch = (rc.bottom - rc.top).max(1);
+        let bar_x = (cw - st.sidebar_w()).max(0);
+
+        if st.embedded_child.is_some()
+            && st.touch_port.is_some()
+            && pt.x >= 0
+            && pt.x < bar_x
+            && pt.y >= 0
+            && pt.y < ch
+        {
+            if st.touch_cursor.is_none() {
+                st.touch_cursor = create_qtv_touch_cursor(false);
+            }
+            if st.touch_cursor_pressed.is_none() {
+                st.touch_cursor_pressed = create_qtv_touch_cursor(true);
+            }
+            let cur = if st.touch_pressing {
+                st.touch_cursor_pressed.or(st.touch_cursor)
+            } else {
+                st.touch_cursor
+            };
+            if let Some(c) = cur {
+                SetCursor(Some(c));
+                return true;
+            }
+        }
+        if st.hovered_btn.is_some() {
+            if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
+                SetCursor(Some(hand));
+                return true;
+            }
+        }
+        if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+            SetCursor(Some(arrow));
+            return true;
+        }
+        false
     }
 
     impl FrameWndState {
@@ -1902,15 +2025,20 @@ mod win_frame {
             }
             WM_SETCURSOR => {
                 if !ptr.is_null() && ((lparam.0 & 0xFFFF) as u32) == 1 {
-                    let st = &*ptr;
-                    if st.hovered_btn.is_some() {
-                        if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
-                            SetCursor(Some(hand));
-                            return LRESULT(1);
-                        }
+                    let st = &mut *ptr;
+                    if apply_frame_cursor(hwnd, st) {
+                        return LRESULT(1);
                     }
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_APP_TOUCH_STATE => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    st.touch_pressing = wparam.0 != 0;
+                    let _ = apply_frame_cursor(hwnd, st);
+                }
+                LRESULT(0)
             }
             WM_LBUTTONDOWN => {
                 if !ptr.is_null() {
@@ -1974,7 +2102,8 @@ mod win_frame {
             }
             WM_KILLFOCUS => {
                 if !ptr.is_null() {
-                    let st = &*ptr;
+                    let st = &mut *ptr;
+                    st.touch_pressing = false;
                     if let Some(ref tx) = st.touch_tx {
                         let _ = tx.send("KR".to_string());
                         broadcast_line_to_slaves(st.serial.as_deref(), "KR");
@@ -2063,7 +2192,13 @@ mod win_frame {
                     }
                 }
                 if !ptr.is_null() {
-                    let st = &*ptr;
+                    let st = &mut *ptr;
+                    if let Some(c) = st.touch_cursor.take() {
+                        let _ = DestroyIcon(HICON(c.0));
+                    }
+                    if let Some(c) = st.touch_cursor_pressed.take() {
+                        let _ = DestroyIcon(HICON(c.0));
+                    }
                     if let Some(tp) = st.touch_port {
                         let _ = send_touch_line(tp, "R");
                     }
@@ -2209,6 +2344,9 @@ mod win_frame {
                 rotated_landscape: false,
                 collapsed: false,
                 tracking_leave: false,
+                touch_pressing: false,
+                touch_cursor: None,
+                touch_cursor_pressed: None,
                 toolbar_w_shared: toolbar_w_shared.clone(),
             });
             let state_ptr = Box::into_raw(state);
@@ -2310,6 +2448,12 @@ mod win_frame {
                             );
 
                             let _ = SetParent(child_hwnd, Some(hwnd));
+                            if touch_port.is_some() {
+                                // Match QTV Hub phone-frame.exe: disable embedded SDL child window so
+                                // WM_SETCURSOR & hover stay on AndroidHubPhoneFrame (shows the circular
+                                // QTV fingertip touch cursor instead of SDL's default arrow!).
+                                let _ = EnableWindow(child_hwnd, false);
+                            }
 
                             let st = &mut *state_ptr;
                             let sw = st.sidebar_w();
@@ -2427,5 +2571,86 @@ pub fn spawn_phone_frame(
         attach_req: Arc::new(Mutex::new(None)),
         close_flag: Arc::new(AtomicBool::new(false)),
         anchor_pos: Arc::new(Mutex::new(None)),
+    }
+}
+
+/// Renders a 4x4 supersampled premultiplied BGRA bitmap matching QTV Hub `phone-frame.exe`'s
+/// exact 6-ring concentric fingertip touch cursor (`26px @ 96 DPI`, centered hotspot).
+pub fn render_qtv_touch_cursor_bgra(sz: i32, pressed: bool) -> Vec<u32> {
+    let sz = sz.clamp(20, 96) as usize;
+    let scale = (sz as f32) / 26.0;
+    let s = scale * if pressed { 0.88 } else { 1.0 };
+    let half = (sz as f32) * 0.5;
+    let layers: [(f32, f32, f32, f32); 6] = [
+        (8.4 * s, 10.6 * s, 0.70, 0.0),
+        (6.8 * s, 9.2 * s, 0.95, 255.0),
+        (6.0 * s, 6.9 * s, 0.45, 0.0),
+        (0.0, 6.0 * s, if pressed { 0.30 } else { 0.14 }, 255.0),
+        (0.0, 2.5 * s, 0.65, 0.0),
+        (0.0, 1.6 * s, 1.00, 255.0),
+    ];
+
+    let mut out = vec![0u32; sz * sz];
+    for y in 0..sz {
+        for x in 0..sz {
+            let mut out_gray = 0.0f32;
+            let mut out_alpha = 0.0f32;
+            for &(r_in, r_out, la, lgray) in &layers {
+                let r_in2 = r_in * r_in;
+                let r_out2 = r_out * r_out;
+                let mut hits = 0u32;
+                for sy in 0..4 {
+                    let dy = (y as f32) + ((sy as f32) + 0.5) * 0.25 - half;
+                    let dy2 = dy * dy;
+                    for sx in 0..4 {
+                        let dx = (x as f32) + ((sx as f32) + 0.5) * 0.25 - half;
+                        let d2 = dx * dx + dy2;
+                        if d2 >= r_in2 && d2 < r_out2 {
+                            hits += 1;
+                        }
+                    }
+                }
+                let sa = (hits as f32) * 0.0625 * la;
+                if sa > 0.0 {
+                    let inv = 1.0 - sa;
+                    let new_a = sa + out_alpha * inv;
+                    if new_a > 0.0 {
+                        out_gray = (lgray * sa + out_gray * out_alpha * inv) / new_a;
+                    }
+                    out_alpha = new_a;
+                }
+            }
+            let c = (out_gray * out_alpha + 0.5).clamp(0.0, 255.0) as u32;
+            let a = (out_alpha * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+            out[y * sz + x] = (a << 24) | (c << 16) | (c << 8) | c;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qtv_touch_cursor_has_crisp_white_center_ring_and_transparent_corners() {
+        let sz = 26usize;
+        let idle = render_qtv_touch_cursor_bgra(sz as i32, false);
+        assert_eq!(idle.len(), sz * sz);
+        // Corner pixel must be fully transparent
+        assert_eq!(idle[0], 0);
+        // Center pixel (13, 13) must be opaque crisp white pinpoint dot
+        let center = idle[13 * sz + 13];
+        assert_eq!(center >> 24, 255);
+        assert!((center & 0xFF) >= 250);
+        // Outer white ring at radius ~8px -> (21, 13) must be bright white & high alpha
+        let ring = idle[13 * sz + 21];
+        assert!((ring >> 24) >= 220 && (ring & 0xFF) >= 180);
+        // Frosted inner fill at radius ~4px -> (17, 13) must be subtle translucent white (brighter when pressed)
+        let pressed = render_qtv_touch_cursor_bgra(sz as i32, true);
+        let fill_idle_a = idle[13 * sz + 17] >> 24;
+        let fill_press_a = pressed[13 * sz + 17] >> 24;
+        assert!(fill_idle_a > 20 && fill_idle_a < 70);
+        assert!(fill_press_a > fill_idle_a);
     }
 }
