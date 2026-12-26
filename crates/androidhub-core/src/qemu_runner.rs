@@ -506,18 +506,41 @@ pub fn spawn_modem_sim(data_root: &Path, phone_id: &str, modem_port: u16) -> Opt
     None
 }
 
+/// Returns the sparse virtual `data.qcow2` size (GiB) so Settings -> Storage reports authentic retail flash
+/// (with `/system` statfs isolated to 2.4 GB via read-only overlay so `/system + /data` is never double-counted):
+/// - `110` GiB (~108 GiB usable ext4; `116 GB + 2.4 GB = 118.4 GB <= 128 GB`) -> **`128 GB`** (~17 GB System)
+/// - `210` GiB (~207 GiB usable ext4; `222 GB + 2.4 GB = 224.4 GB <= 256 GB`) -> **`256 GB`** (~43 GB System)
+pub fn preset_storage_gib(preset: &str) -> u64 {
+    match preset {
+        "galaxy-s23-ultra" | "galaxy-s24-ultra" | "s23-ultra" | "s24-ultra" | "poco-f6"
+        | "xiaomi-14" | "oneplus-12" | "pixel-8-pro" | "lab-d" => 210,
+        _ => 110,
+    }
+}
+
 pub fn create_qcow2_disk(
     qemu_img: &Path,
     disk_path: &Path,
     base_img: Option<&Path>,
 ) -> Result<(), String> {
+    create_qcow2_disk_sized(qemu_img, disk_path, base_img, 110)
+}
+
+pub fn create_qcow2_disk_sized(
+    qemu_img: &Path,
+    disk_path: &Path,
+    base_img: Option<&Path>,
+    target_gib: u64,
+) -> Result<(), String> {
+    let min_gib = target_gib.max(16);
     if disk_path.exists() {
-        let _ = ensure_qcow2_min_size(qemu_img, disk_path, 16);
+        let _ = ensure_qcow2_min_size(qemu_img, disk_path, min_gib);
         return Ok(());
     }
     if let Some(parent) = disk_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
+    let size_arg = format!("{min_gib}G");
     let qemu_img_buf = qemu_img.to_path_buf();
     let mut cmd = adb::hidden_command(&qemu_img_buf);
     if let Some(base) = base_img {
@@ -530,10 +553,10 @@ pub fn create_qcow2_disk(
             "-b",
             &base.to_string_lossy(),
             &disk_path.to_string_lossy(),
-            "16G",
+            &size_arg,
         ]);
     } else {
-        cmd.args(["create", "-f", "qcow2", &disk_path.to_string_lossy(), "16G"]);
+        cmd.args(["create", "-f", "qcow2", &disk_path.to_string_lossy(), &size_arg]);
     }
     let out = cmd.output().map_err(|e| format!("Lỗi chạy qemu-img: {e}"))?;
     if !out.status.success() {

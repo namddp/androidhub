@@ -497,7 +497,7 @@ pub fn launch_scrcpy_for_phone_opts(
                 }
             };
             running_viewers.lock().unwrap().insert(phone_id.to_string(), pid);
-            frame.attach_scrcpy(pid, Some(tp), &ready_title);
+            frame.attach_scrcpy(pid, Some(tp), Some(serial.to_string()), &ready_title);
             return Ok(pid);
         }
     }
@@ -802,9 +802,11 @@ pub fn compute_identity_signature(data_root: &Path, phone: &phones::PhoneProfile
     let mnc = sim.get("mnc").and_then(|v| v.as_str()).unwrap_or(def_mnc);
     let dev_serial = sim.get("serial").and_then(|v| v.as_str()).unwrap_or("AH7788991122");
     let up = phones::resolve_phone_uptime_profile(data_root, phone);
+    let (wifi_mac, bt_mac, _, _) = phones::resolve_phone_wifi_macs(phone);
+    let storage_gib = crate::qemu_runner::preset_storage_gib(&phone.preset);
 
     let payload = format!(
-        "ah-early-v9|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|berberis-0.2.3",
+        "ah-early-v12|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|berberis-0.2.3",
         phone.preset,
         p.model,
         p.fingerprint,
@@ -816,6 +818,9 @@ pub fn compute_identity_signature(data_root: &Path, phone: &phones::PhoneProfile
         mnc,
         phone.arm_mode,
         up.boot_epoch_sec,
+        wifi_mac,
+        bt_mac,
+        storage_gib,
         GRALLOC_GBM_PATCHED_MD5,
         GRALLOC_AH_64_MD5,
         GRALLOC_AH_32_MD5,
@@ -1157,13 +1162,28 @@ fn apply_identity_with_resetprop(
             "nohup sh -c 'echo $$ > /data/local/tmp/uptime_ticker.pid; u={base_uptime_secs}; idl={base_idle_secs}; while true; do sleep 5; u=$((u+5)); idl=$((idl+17)); c1=$(( (u*37)%100 )); c2=$(( (idl*53)%100 )); printf \"%s.%02d %s.%02d\\n\" \"$u\" \"$c1\" \"$idl\" \"$c2\" > /data/local/tmp/fake_uptime; done' >/dev/null 2>&1 &"
         ));
     } else {
-        // Restore /dev/input/event* nodes wiped by redroid.common.rc early-init, bind virtual modem vport
-        // BEFORE vendor.ril-daemon starts so LTE signal bars appear immediately, & grant Codec2 dma_heap access.
+        // Restore /dev/input/event* nodes (excluding synthetic QEMU Virtio nodes so Android sees ONLY
+        // authentic sec_touchscreen / fts_ts, gpio_keys & Keyboard K380), set real vendor Wi-Fi & BT
+        // factory MAC BEFORE vendor.wifi_hal_legacy starts, bind virtual modem vport BEFORE RIL starts,
+        // and grant Codec2 dma_heap access.
+        let (wifi_mac, bt_mac, _, _) = phones::resolve_phone_wifi_macs(phone);
+        lines.push(format!(
+            "if ip link show wlan0 >/dev/null 2>&1; then ip link set wlan0 down 2>/dev/null || true; ip link set wlan0 address '{wifi_mac}' 2>/dev/null || true; ip link set wlan0 up 2>/dev/null || true; fi"
+        ));
+        lines.push(format!(
+            "if [ -f /data/misc/apexdata/com.android.wifi/WifiConfigStore.xml ]; then sed -i 's|<string name=\"wifi_sta_factory_mac_address\">[^<]*</string>|<string name=\"wifi_sta_factory_mac_address\">{wifi_mac}</string>|g' /data/misc/apexdata/com.android.wifi/WifiConfigStore.xml 2>/dev/null || true; fi"
+        ));
+        lines.push(format!("$RP ro.boot.wifimacaddr '{wifi_mac}'"));
+        lines.push(format!("$RP persist.vendor.wifi.mac '{wifi_mac}'"));
+        lines.push(format!("$RP vendor.bt.rootcanal_mac_address '{bt_mac}'"));
+        // Isolate /system statfs to a realistic 2.4 GB read-only overlay (zero RAM cost, 100% file pass-through)
+        // so Android 14 StorageManagerService (`statfs(/system) + statfs(/data)`) never double-counts /data!
+        lines.push("if [ -f /system/lib64/libndk_translation.so ] && ! grep -q ' /system overlay ' /proc/mounts 2>/dev/null; then mkdir -p /mnt/ah_sysstat 2>/dev/null || true; mount -t tmpfs -o size=2400M tmpfs /mnt/ah_sysstat 2>/dev/null || true; mount -t overlay overlay -o ro,lowerdir=/mnt/ah_sysstat:/system /system 2>/dev/null || true; fi".to_string());
         lines.push("[ -x /vendor/bin/ah_setup_modem.sh ] && /vendor/bin/ah_setup_modem.sh".to_string());
         lines.push("setprop vendor.qemu.vport.modem /dev/ah_modem".to_string());
         lines.push("chmod 0666 /dev/dma_heap/system 2>/dev/null || true".to_string());
         lines.push("mkdir -p /dev/input".to_string());
-        lines.push("for d in /sys/class/input/event*; do n=$(basename \"$d\"); dev=$(cat \"$d/dev\" 2>/dev/null); maj=${dev%:*}; min=${dev#*:}; [ -n \"$maj\" ] && [ ! -e \"/dev/input/$n\" ] && mknod \"/dev/input/$n\" c \"$maj\" \"$min\" && chmod 660 \"/dev/input/$n\"; done".to_string());
+        lines.push("for d in /sys/class/input/event*; do n=$(basename \"$d\"); nm=$(cat \"$d/device/name\" 2>/dev/null); case \"$nm\" in *QEMU*|*Virtio*|*Power\\ Button*) rm -f \"/dev/input/$n\" 2>/dev/null || true; continue ;; esac; dev=$(cat \"$d/dev\" 2>/dev/null); maj=${dev%:*}; min=${dev#*:}; [ -n \"$maj\" ] && [ ! -e \"/dev/input/$n\" ] && mknod \"/dev/input/$n\" c \"$maj\" \"$min\" && chmod 660 \"/dev/input/$n\"; done".to_string());
         // Pre-authorize the host PC's ADB public key & disable RSA prompt so adbd never locks out when ro.debuggable=0
         lines.push("$RP ro.adb.secure '0'".to_string());
         if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
@@ -1479,9 +1499,10 @@ pub fn build_battery_daemon_script(initial_level: u8) -> String {
     )
 }
 
-/// Generates a real virtual Wi-Fi AP (`hostapd` on `wlan1` + `dnsmasq` DHCP + `iptables` NAT to `eth0`)
-/// and connects Android's real `WifiManager` on `wlan0` (`mac80211_hwsim`).
+/// Generates a real virtual Wi-Fi AP (`hostapd` on `wlan1` with real router OUI BSSID + `dnsmasq` DHCP + `iptables` NAT to `eth0`)
+/// and connects Android's real `WifiManager` on `wlan0` (`mac80211_hwsim`) using the phone's authentic vendor hardware MAC (`-r none`).
 pub fn build_redroid_wifi_script(phone: &phones::PhoneProfile) -> String {
+    let (wifi_mac, _bt_mac, bssid, ssid) = phones::resolve_phone_wifi_macs(phone);
     let tag: String = phone
         .id
         .chars()
@@ -1490,28 +1511,23 @@ pub fn build_redroid_wifi_script(phone: &phones::PhoneProfile) -> String {
         .collect::<String>()
         .to_uppercase();
     let tag = if tag.len() == 4 { tag } else { "A4F2".to_string() };
-    let prefix = match phone.country.to_uppercase().as_str() {
-        "JP" => "NTT-FLETS-5G",
-        "VN" => "VNPT-5G",
-        "US" => "Xfinity-5G",
-        "KR" => "KT_GiGA_5G",
-        "GB" | "UK" => "BT-Hub6",
-        "DE" => "FRITZBox-5G",
-        "SG" => "Singtel-5G",
-        _ => "TP-Link_5G",
-    };
-    let ssid = format!("{prefix}-{tag}");
     let pass = format!("AhWiFi{tag}2026");
-    let b1 = 0x20u8 | (phone.id.bytes().nth(0).unwrap_or(0x4a) & 0x0e);
-    let b2 = phone.id.bytes().nth(1).unwrap_or(0x88);
-    let b3 = phone.id.bytes().nth(2).unwrap_or(0x3c);
-    let b4 = phone.id.bytes().nth(3).unwrap_or(0x91);
-    let bssid = format!("02:{b1:02x}:{b2:02x}:{b3:02x}:{b4:02x}:01");
 
     format!(
         "#!/system/bin/sh\n\
          [ -x /vendor/bin/hw/hostapd ] || exit 0\n\
          ip link show wlan1 >/dev/null 2>&1 || exit 0\n\
+         # Ensure wlan0 carries its real vendor OUI factory MAC (never placeholder 02:00:00:00:00:00)\n\
+         CUR_MAC=$(cat /sys/class/net/wlan0/address 2>/dev/null | tr 'A-Z' 'a-z')\n\
+         if [ \"$CUR_MAC\" != '{wifi_mac}' ]; then\n\
+           cmd wifi set-wifi-enabled disabled >/dev/null 2>&1 || true\n\
+           sleep 1\n\
+           ip link set wlan0 down 2>/dev/null || true\n\
+           ip link set wlan0 address {wifi_mac} 2>/dev/null || true\n\
+           ip link set wlan0 up 2>/dev/null || true\n\
+           setprop ctl.restart vendor.wifi_hal_legacy 2>/dev/null || true\n\
+           sleep 1\n\
+         fi\n\
          killall hostapd 2>/dev/null || true\n\
          if [ -f /data/local/tmp/ah_dnsmasq.pid ]; then kill $(cat /data/local/tmp/ah_dnsmasq.pid) 2>/dev/null || true; fi\n\
          killall dnsmasq 2>/dev/null || true\n\
@@ -1521,7 +1537,7 @@ driver=nl80211\n\
 bssid={bssid}\n\
 ssid={ssid}\n\
 hw_mode=g\n\
-channel=6\n\
+channel=4\n\
 ieee80211n=1\n\
 wmm_enabled=1\n\
 auth_algs=1\n\
@@ -1552,9 +1568,14 @@ EOF_HAPD\n\
          ip rule add pref 500 to 10.0.2.0/24 lookup main 2>/dev/null || true\n\
          ip rule add pref 600 to 192.168.1.0/24 lookup main 2>/dev/null || true\n\
          ip rule add pref 25000 lookup main 2>/dev/null || true\n\
+         settings put global wifi_connected_mac_randomization_enabled 0 2>/dev/null || true\n\
          cmd wifi set-wifi-enabled enabled >/dev/null 2>&1 || true\n\
          sleep 1\n\
-         cmd wifi connect-network '{ssid}' wpa2 '{pass}' >/dev/null 2>&1 || true\n"
+         # Clear stale saved networks that used old SSIDs or randomized MACs so WifiInfo exposes our real vendor MAC\n\
+         for nid in $(cmd wifi list-networks 2>/dev/null | awk 'NR>1 && $1 ~ /^[0-9]+$/ {{print $1}}'); do\n\
+           cmd wifi forget-network \"$nid\" >/dev/null 2>&1 || true\n\
+         done\n\
+         cmd wifi connect-network '{ssid}' wpa2 '{pass}' -r none >/dev/null 2>&1 || true\n"
     )
 }
 
@@ -1571,7 +1592,7 @@ pub const GRALLOC_AH_32_MD5: &str = "3dc32f9b826de32604e61f6e0e052c07";
 /// Expected MD5 hash of AndroidHub's open-source kernel `/dev/uinput` touchscreen daemon (`runtime/touch/ah_touchd.c`),
 /// which registers `sec_touchscreen` / `fts_ts` (`INPUT_PROP_DIRECT`, `ABS_MT_PRESSURE`, `ABS_MT_TOUCH_MAJOR/MINOR`)
 /// and streams live finger gestures over QEMU virtio-serial port `ah.touch`.
-pub const AH_TOUCHD_MD5: &str = "b51ee7505d7726d1fea0e52910a66188";
+pub const AH_TOUCHD_MD5: &str = "e0682ea4ab1d959f1048330f87480c64";
 
 /// Locates staged `ah-touchd` binary under `<vm-pack>/berberis/vendor/bin/ah-touchd`.
 pub fn ah_touchd_pack_path(vm_pack_dir: &Path) -> Option<PathBuf> {
@@ -1850,12 +1871,15 @@ fn sync_berberis_translator_if_needed(adb_bin: &PathBuf, serial: &str) -> bool {
 
 /// Builds the post-boot shell command for `qemu-redroid` guests:
 /// 1. Grants world rw on `/dev/dma_heap/system` so 64-bit Codec2 video decoders work for all apps.
-/// 2. Online-grows `/dev/vda` ext4 via a temporary mount point only when `/data` is still < 14 GiB.
+/// 2. Online-grows `/dev/vda` ext4 via a temporary mount point whenever `/data` is smaller than 90%
+///    of the backing sparse `data.qcow2` (110 GiB -> 128 GB retail, 228 GiB -> 256 GB retail).
 /// 3. Binds the virtual Cuttlefish AIDL RIL modem and restarts `vendor.ril-daemon` only if needed.
 pub fn build_redroid_post_boot_cmd() -> &'static str {
     "chmod 0666 /dev/dma_heap/system 2>/dev/null || true; \
      DF_KB=$(df -k /data 2>/dev/null | awk 'NR==2{print $2}'); \
-     if [ -x /system/bin/resize2fs ] && [ \"${DF_KB:-0}\" -lt 14000000 ]; then \
+     BLK_SEC=$(cat /sys/block/vda/size 2>/dev/null || echo 0); \
+     TGT_KB=$(awk -v s=\"${BLK_SEC:-0}\" 'BEGIN{t=int((s/2)*0.90); if(t<14000000) t=14000000; printf \"%d\", t}'); \
+     if [ -x /system/bin/resize2fs ] && [ \"${DF_KB:-0}\" -lt \"$TGT_KB\" ]; then \
        for dev in /dev/vda /dev/block/vda; do \
          if [ -b \"$dev\" ]; then \
            mkdir -p /mnt/ah_grow 2>/dev/null || true; \
@@ -2412,7 +2436,7 @@ pub fn spawn_boot_provisioner(
                             }
                         };
                         rv.lock().unwrap().insert(pid_s, pid);
-                        frame.attach_scrcpy(pid, Some(tp), &title);
+                        frame.attach_scrcpy(pid, Some(tp), Some(ser_s), &title);
                         return Ok(pid);
                     }
                     // Fallback (AVD / non-touchd): launch standalone 60 FPS scrcpy at frame's exact position and dismiss frame
@@ -2633,15 +2657,25 @@ mod tests {
             boot_progress: 0,
             boot_stage: String::new(),
         };
+        let (wifi_mac, bt_mac, ap_bssid, ssid) = phones::resolve_phone_wifi_macs(&phone);
+        assert!(phones::is_valid_vendor_mac(&wifi_mac));
+        assert!(phones::is_valid_vendor_mac(&ap_bssid));
+        assert_ne!(wifi_mac, "02:00:00:00:00:00");
+        assert!(bt_mac.len() == 17);
         let w = build_redroid_wifi_script(&phone);
-        assert!(w.contains("ssid=NTT-FLETS-5G-1688"));
+        assert!(w.contains(&format!("ssid={ssid}")));
+        assert!(w.contains(&format!("bssid={ap_bssid}")));
+        assert!(w.contains(&format!("ip link set wlan0 address {wifi_mac}")));
         assert!(w.contains("interface=wlan1"));
         assert!(w.contains("/vendor/bin/hw/hostapd"));
         assert!(w.contains("/system/bin/dnsmasq"));
         assert!(w.contains("--port=0 --no-daemon"));
         assert!(w.contains("--dhcp-option=6,10.0.2.3,1.1.1.1"));
         assert!(w.contains("MASQUERADE"));
-        assert!(w.contains("cmd wifi connect-network 'NTT-FLETS-5G-1688' wpa2"));
+        assert!(w.contains(&format!("cmd wifi connect-network '{ssid}' wpa2")));
+        assert!(w.contains("-r none"));
+        assert_eq!(crate::qemu_runner::preset_storage_gib("lab-c"), 110);
+        assert_eq!(crate::qemu_runner::preset_storage_gib("poco-f6"), 210);
     }
 
     #[test]

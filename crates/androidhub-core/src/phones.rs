@@ -484,6 +484,132 @@ pub fn delete_phone(conn: &Connection, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Checks whether a colon-separated MAC string is a valid globally-administered unicast vendor MAC
+/// (rejecting placeholder `02:00:00:00:00:00` and locally-administered bit-1 `x2/x6/xa/xe` MACs).
+pub fn is_valid_vendor_mac(mac: &str) -> bool {
+    let parts: Vec<&str> = mac.trim().split(':').collect();
+    if parts.len() != 6 {
+        return false;
+    }
+    let Ok(b0) = u8::from_str_radix(parts[0], 16) else {
+        return false;
+    };
+    if (b0 & 0x03) != 0 {
+        return false;
+    }
+    parts.iter().all(|p| p.len() == 2 && u8::from_str_radix(p, 16).is_ok())
+        && !mac.eq_ignore_ascii_case("00:00:00:00:00:00")
+}
+
+fn vendor_ouis_for_preset(preset: &str) -> &'static [&'static str] {
+    let low = preset.to_lowercase();
+    if low.contains("poco") || low.contains("xiaomi") || low.contains("redmi") {
+        &["7c:1d:d9", "64:cc:2e", "9c:99:a0", "f0:b4:29", "28:e3:1f", "50:8f:4c"]
+    } else if low.contains("pixel") || low == "lab-d" {
+        &["3c:5a:b4", "f4:f5:d8", "54:60:09", "d8:6c:63", "a4:77:33"]
+    } else if low.contains("oneplus") {
+        &["94:65:2d", "c0:ee:fb", "ac:37:43"]
+    } else {
+        // Samsung Electronics registered IEEE OUIs (globally-administered, unicast)
+        &["a0:21:95", "c0:bd:d1", "f4:42:8f", "88:32:9b", "5c:49:7d", "d0:22:be", "34:23:ba", "94:35:0a"]
+    }
+}
+
+fn fnv1a_u64(input: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in input.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Derives authentic, deterministic vendor OUI `(wifi_mac, bt_mac_upper, ap_bssid, ssid)` for a phone.
+/// - `wifi_mac`: real Samsung/Xiaomi/Pixel/OnePlus OUI (e.g. `a0:21:95:a3:49:0a`) — never `02:00:00:00:00:00`.
+/// - `bt_mac_upper`: `wifi_mac + 1` in uppercase (e.g. `A0:21:95:A3:49:0B`), matching real phone hardware.
+/// - `ap_bssid` & `ssid`: country-matched consumer Wi-Fi router OUI + SSID (e.g. JP `aterm-XXXXXX-g` with NEC `1c:b1:7f`).
+pub fn resolve_phone_wifi_macs(phone: &PhoneProfile) -> (String, String, String, String) {
+    let sim: Value = serde_json::from_str(&phone.sim_json).unwrap_or(Value::Null);
+    let dev_serial = sim.get("serial").and_then(|v| v.as_str()).unwrap_or("");
+    let seed_str = format!("{}|{}|{}", phone.id, dev_serial, phone.preset);
+    let h = fnv1a_u64(&seed_str);
+
+    let wifi_mac = sim
+        .get("wifi_mac")
+        .and_then(|v| v.as_str())
+        .filter(|m| is_valid_vendor_mac(m))
+        .or_else(|| {
+            sim.get("mac")
+                .and_then(|v| v.as_str())
+                .filter(|m| is_valid_vendor_mac(m))
+        })
+        .map(|s| s.to_lowercase())
+        .unwrap_or_else(|| {
+            let ouis = vendor_ouis_for_preset(&phone.preset);
+            let oui = ouis[(h as usize) % ouis.len()];
+            let b3 = ((h >> 8) & 0xff) as u8;
+            let b4 = ((h >> 16) & 0xff) as u8;
+            let b5 = (((h >> 24) & 0xfe) as u8).max(0x02);
+            format!("{oui}:{b3:02x}:{b4:02x}:{b5:02x}")
+        });
+
+    let parts: Vec<u8> = wifi_mac
+        .split(':')
+        .filter_map(|p| u8::from_str_radix(p, 16).ok())
+        .collect();
+    let bt_mac = if parts.len() == 6 {
+        format!(
+            "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+            parts[0],
+            parts[1],
+            parts[2],
+            parts[3],
+            parts[4],
+            parts[5].wrapping_add(1)
+        )
+    } else {
+        "A0:21:95:A3:49:0B".to_string()
+    };
+
+    let h_ap = fnv1a_u64(&format!("ap|{}|{}", phone.id, phone.country));
+    let tag6 = format!("{:06X}", (h_ap & 0xFFFFFF) as u32);
+    let tag4 = &tag6[..4];
+    let (router_oui, ssid) = match phone.country.to_uppercase().as_str() {
+        "JP" => {
+            if (h_ap & 1) == 0 {
+                ("1c:b1:7f", format!("aterm-{tag6}-g"))
+            } else {
+                ("bc:30:d9", format!("Buffalo-G-{tag4}"))
+            }
+        }
+        "VN" => {
+            if (h_ap & 1) == 0 {
+                ("50:c7:bf", format!("VNPT-{tag4}"))
+            } else {
+                ("f4:f2:6d", format!("FPT_Telecom_{tag4}"))
+            }
+        }
+        "US" => {
+            if (h_ap & 1) == 0 {
+                ("a4:2b:8c", format!("NETGEAR-{tag4}"))
+            } else {
+                ("04:d4:c4", format!("Xfinity-{tag4}"))
+            }
+        }
+        "KR" => ("88:36:6c", format!("KT_GiGA_5G_{tag4}")),
+        "GB" | "UK" => ("a4:2b:8c", format!("BT-Hub6-{tag4}")),
+        "DE" => ("04:d4:c4", format!("FRITZBox-{tag4}")),
+        "SG" => ("50:c7:bf", format!("Singtel-{tag4}")),
+        _ => ("50:c7:bf", format!("TP-Link_{tag4}")),
+    };
+    let rb3 = ((h_ap >> 24) & 0xff) as u8;
+    let rb4 = ((h_ap >> 32) & 0xff) as u8;
+    let rb5 = (((h_ap >> 40) & 0xfe) as u8).max(0x04);
+    let ap_bssid = format!("{router_oui}:{rb3:02x}:{rb4:02x}:{rb5:02x}");
+
+    (wifi_mac, bt_mac, ap_bssid, ssid)
+}
+
 pub fn generate_phone_identity(conn: &Connection, data_root: &Path, phone: &PhoneProfile) -> Result<Value, String> {
     let mut rng = rand::rng();
     let serial: String = (0..12)
@@ -492,15 +618,20 @@ pub fn generate_phone_identity(conn: &Connection, data_root: &Path, phone: &Phon
             chars[rng.random_range(0..chars.len())] as char
         })
         .collect();
-    let mac = format!(
-        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        (rng.random::<u8>() & 0xfe) | 0x02,
-        rng.random::<u8>(),
-        rng.random::<u8>(),
-        rng.random::<u8>(),
-        rng.random::<u8>(),
-        rng.random::<u8>()
+    let ouis = vendor_ouis_for_preset(&phone.preset);
+    let oui = ouis[rng.random_range(0..ouis.len())];
+    let mb3: u8 = rng.random();
+    let mb4: u8 = rng.random();
+    let mb5: u8 = (rng.random::<u8>() & 0xfe).max(0x02);
+    let wifi_mac = format!("{oui}:{mb3:02x}:{mb4:02x}:{mb5:02x}");
+    let bt_mac = format!(
+        "{}:{:02X}:{:02X}:{:02X}",
+        oui.to_uppercase(),
+        mb3,
+        mb4,
+        mb5.wrapping_add(1)
     );
+    let mac = wifi_mac.clone();
     let imei = format!("35{:013}", rng.random_range(100_000_000_000_0u64..999_999_999_999_9u64));
     let (mcc, mnc, prefix) = country_sim_meta(&phone.country);
     let imsi_tail_len = 15usize.saturating_sub(mcc.len() + mnc.len());
@@ -531,6 +662,8 @@ pub fn generate_phone_identity(conn: &Connection, data_root: &Path, phone: &Phon
         "source": "seed",
         "serial": serial,
         "mac": mac,
+        "wifi_mac": wifi_mac,
+        "bt_mac": bt_mac,
         "preset": phone.preset,
         "arm_mode": phone.arm_mode,
         "uptime_days": target_days,
@@ -550,6 +683,8 @@ pub fn generate_phone_identity(conn: &Connection, data_root: &Path, phone: &Phon
         "msisdn": msisdn,
         "serial": serial,
         "mac": mac,
+        "wifi_mac": wifi_mac,
+        "bt_mac": bt_mac,
     });
     let modem_str = serde_json::to_string_pretty(&modem_json).unwrap();
     std::fs::write(
@@ -887,10 +1022,28 @@ pub fn start_phone_process_with_proxy(
         .get("serial")
         .and_then(|v| v.as_str())
         .unwrap_or("AH8812009911");
-    let dev_mac = sim
-        .get("mac")
-        .and_then(|v| v.as_str())
-        .unwrap_or("a6:e8:d2:7e:b0:f4");
+    let (resolved_wifi_mac, _, _, _) = resolve_phone_wifi_macs(phone);
+    // Derive a distinct real-vendor unicast MAC for QEMU virtio-net (eth0) from wifi_mac + 2
+    let dev_mac = {
+        let parts: Vec<u8> = resolved_wifi_mac
+            .split(':')
+            .filter_map(|p| u8::from_str_radix(p, 16).ok())
+            .collect();
+        if parts.len() == 6 {
+            format!(
+                "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                parts[0],
+                parts[1],
+                parts[2],
+                parts[3],
+                parts[4],
+                parts[5].wrapping_add(2)
+            )
+        } else {
+            "a0:21:95:42:18:0c".to_string()
+        }
+    };
+    let dev_mac = dev_mac.as_str();
 
     if phone.runtime == "qemu-redroid" {
         let existing_pid = running_map.lock().unwrap().get(&phone.id).copied();
@@ -937,7 +1090,13 @@ pub fn start_phone_process_with_proxy(
                 } else {
                     None
                 };
-                qemu_runner::create_qcow2_disk(Path::new(&status.qemu_img_path), &overlay, base_opt)?;
+                let target_gib = qemu_runner::preset_storage_gib(&phone.preset);
+                qemu_runner::create_qcow2_disk_sized(
+                    Path::new(&status.qemu_img_path),
+                    &overlay,
+                    base_opt,
+                    target_gib,
+                )?;
             }
             let luks_path = qemu_runner::default_luks_overlay_path();
             let luks_pipe = if luks_path.exists() {

@@ -13,10 +13,11 @@
 //!      (`/dev/uinput` `sec_touchscreen` with `ABS_MT_PRESSURE`, `ABS_MT_TOUCH_MAJOR`, `ABS_MT_TOUCH_MINOR`).
 
 use crate::adb;
+use crate::phone_toolbar::{self, ToolbarAction, TOOLBAR_COLLAPSED_WIDTH, TOOLBAR_WIDTH};
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -252,13 +253,13 @@ pub fn probe_touch_port(port: u16) -> bool {
     send_touch_line(port, "PING").is_ok()
 }
 
-/// Handle to a live native `AndroidHubPhoneFrame` window (progress splash -> live embedded 60 FPS phone).
+/// Handle to a live native `AndroidHubPhoneFrame` window (progress splash -> live embedded 60 FPS phone + QTV toolbar).
 #[derive(Clone)]
 pub struct PhoneFrameHandle {
     percent: Arc<AtomicU8>,
     stage: Arc<Mutex<String>>,
     ready_title: Arc<Mutex<String>>,
-    attach_req: Arc<Mutex<Option<(u32, Option<u16>, String)>>>,
+    attach_req: Arc<Mutex<Option<(u32, Option<u16>, Option<String>, String)>>>,
     close_flag: Arc<AtomicBool>,
     anchor_pos: Arc<Mutex<Option<(i32, i32)>>>,
 }
@@ -271,7 +272,13 @@ impl PhoneFrameHandle {
         }
     }
 
-    pub fn attach_scrcpy(&self, scrcpy_pid: u32, touch_port: Option<u16>, title_ready: &str) {
+    pub fn attach_scrcpy(
+        &self,
+        scrcpy_pid: u32,
+        touch_port: Option<u16>,
+        serial: Option<String>,
+        title_ready: &str,
+    ) {
         self.percent.store(100, Ordering::SeqCst);
         if let Ok(mut g) = self.stage.lock() {
             *g = "Sẵn sàng!".to_string();
@@ -280,7 +287,7 @@ impl PhoneFrameHandle {
             *g = title_ready.to_string();
         }
         if let Ok(mut req) = self.attach_req.lock() {
-            *req = Some((scrcpy_pid, touch_port, title_ready.to_string()));
+            *req = Some((scrcpy_pid, touch_port, serial, title_ready.to_string()));
         }
     }
 
@@ -312,28 +319,33 @@ mod win_frame {
     use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SetFocus, VK_CONTROL};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRectEx, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
         DispatchMessageW, EnumWindows, GetClientRect, GetWindowLongPtrW, GetWindowRect,
         GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, LoadImageW,
-        PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-        SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, SetWindowsHookExW,
-        ShowWindow, SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, WindowFromPoint,
-        GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, HHOOK, HICON, IDC_ARROW, IMAGE_ICON, LR_DEFAULTSIZE,
+        PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetCursor,
+        SetForegroundWindow, SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos,
+        SetWindowTextW, SetWindowsHookExW, ShowWindow, SystemParametersInfoW, TranslateMessage,
+        UnhookWindowsHookEx, WindowFromPoint, GWLP_USERDATA, GWL_EXSTYLE, GWL_STYLE, HHOOK, HICON,
+        HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE,
         LR_LOADFROMFILE, MSG, MSLLHOOKSTRUCT, PM_REMOVE, SPI_GETWORKAREA, SWP_FRAMECHANGED,
         SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOW,
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WH_MOUSE_LL, WM_APP, WM_CLOSE, WM_DESTROY,
         WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
         WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT, WM_RBUTTONDOWN,
-        WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_CAPTION,
-        WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
-        WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+        WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
+        WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+        WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
     };
 
     const WM_APP_FOCUS_CHILD: u32 = WM_APP + 11;
-    // Exact 9:20 aspect ratio (1080x2400 & 1220x2712 are both 0.450) so scrcpy fills 100% edge-to-edge
-    const DEFAULT_CLIENT_W: i32 = 297;
+    const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+    // Exact 9:20 phone viewport (297x660) + right QTV-style sidebar (48px) = 345x660 client area
+    const DEFAULT_SCREEN_W: i32 = 297;
+    const DEFAULT_CLIENT_W: i32 = DEFAULT_SCREEN_W + TOOLBAR_WIDTH;
     const DEFAULT_CLIENT_H: i32 = 660;
     const PHONE_ASPECT: f64 = 1080.0 / 2400.0;
 
@@ -345,23 +357,69 @@ mod win_frame {
     struct ActiveFrameEntry {
         frame_hwnd: isize,
         child_hwnd: isize,
+        toolbar_w: Arc<AtomicI32>,
         tx: mpsc::Sender<String>,
     }
 
     struct DragState {
         frame_hwnd: isize,
+        toolbar_w: Arc<AtomicI32>,
         tx: mpsc::Sender<String>,
         pinch_mode: bool,
+        start_x: i32,
+        start_y: i32,
+        moved_dist: i32,
         last_x: i32,
         last_y: i32,
+        last_press: i32,
+        last_maj: i32,
+        last_min: i32,
         last_sent: Instant,
+        samples: [(i32, i32, Instant); 5],
+        sample_count: usize,
         seed: u32,
+    }
+
+    impl DragState {
+        fn push_sample(&mut self, x: i32, y: i32, now: Instant) {
+            if self.sample_count < self.samples.len() {
+                self.samples[self.sample_count] = (x, y, now);
+                self.sample_count += 1;
+            } else {
+                self.samples.copy_within(1.., 0);
+                self.samples[4] = (x, y, now);
+            }
+        }
+
+        /// Computes release velocity `(vx, vy)` in 4095-units/ms over the trailing 10..60ms window.
+        fn release_velocity(&self, now: Instant) -> (f64, f64) {
+            if self.sample_count < 2 {
+                return (0.0, 0.0);
+            }
+            let latest = self.samples[self.sample_count - 1];
+            let mut anchor = self.samples[0];
+            for idx in (0..self.sample_count - 1).rev() {
+                let s = self.samples[idx];
+                let age_ms = now.saturating_duration_since(s.2).as_secs_f64() * 1000.0;
+                anchor = s;
+                if age_ms >= 14.0 {
+                    break;
+                }
+            }
+            let dt_ms = latest.2.saturating_duration_since(anchor.2).as_secs_f64() * 1000.0;
+            let staleness_ms = now.saturating_duration_since(latest.2).as_secs_f64() * 1000.0;
+            if dt_ms < 2.0 || staleness_ms > 55.0 {
+                return (0.0, 0.0);
+            }
+            ((latest.0 - anchor.0) as f64 / dt_ms, (latest.1 - anchor.1) as f64 / dt_ms)
+        }
     }
 
     struct HookRegistry {
         frames: Vec<ActiveFrameEntry>,
         drag: Option<DragState>,
         last_wheel_at: Instant,
+        wheel_burst: u8,
         rng: u32,
     }
 
@@ -372,6 +430,7 @@ mod win_frame {
                 frames: Vec::new(),
                 drag: None,
                 last_wheel_at: Instant::now() - Duration::from_secs(1),
+                wheel_burst: 0,
                 rng: 0x6C8E9CF5u32,
             })
         })
@@ -394,7 +453,11 @@ mod win_frame {
         lo + (next_rand(state) % span) as i32
     }
 
-    fn map_screen_point_to_4095(frame_hwnd: HWND, pt: POINT) -> Option<(i32, i32, bool)> {
+    fn map_screen_point_to_4095(
+        frame_hwnd: HWND,
+        pt: POINT,
+        toolbar_w: i32,
+    ) -> Option<(i32, i32, bool)> {
         unsafe {
             if !IsWindow(Some(frame_hwnd)).as_bool() || IsIconic(frame_hwnd).as_bool() {
                 return None;
@@ -403,7 +466,8 @@ mod win_frame {
             if GetClientRect(frame_hwnd, &mut rc).is_err() {
                 return None;
             }
-            let cw = rc.right - rc.left;
+            let total_cw = rc.right - rc.left;
+            let cw = (total_cw - toolbar_w.max(0)).max(1);
             let ch = rc.bottom - rc.top;
             if cw <= 10 || ch <= 10 {
                 return None;
@@ -416,7 +480,7 @@ mod win_frame {
             let ry = (pt.y - tl.y) as f64;
             let cw_f = cw as f64;
             let ch_f = ch as f64;
-            // Compute exact aspect-fitted video rect inside client area so even resized windows stay pixel-accurate
+            // Compute exact aspect-fitted video rect inside the left phone pane (excluding right toolbar rail!)
             let (vx, vy, vw, vh) = if (cw_f / ch_f) > PHONE_ASPECT {
                 let fit_w = ch_f * PHONE_ASPECT;
                 ((cw_f - fit_w) * 0.5, 0.0, fit_w, ch_f)
@@ -424,7 +488,7 @@ mod win_frame {
                 let fit_h = cw_f / PHONE_ASPECT;
                 (0.0, (ch_f - fit_h) * 0.5, cw_f, fit_h)
             };
-            let inside = rx >= vx && rx < (vx + vw) && ry >= vy && ry < (vy + vh);
+            let inside = rx >= vx && rx < (vx + vw) && ry >= vy && ry < (vy + vh) && rx < cw_f;
             let nx = (((rx - vx) / vw).clamp(0.0, 1.0) * 4095.0).round() as i32;
             let ny = (((ry - vy) / vh).clamp(0.0, 1.0) * 4095.0).round() as i32;
             Some((nx, ny, inside))
@@ -488,19 +552,21 @@ mod win_frame {
             WM_MOUSEMOVE => {
                 if let Some(drag) = reg.drag.as_mut() {
                     let fhwnd = HWND(drag.frame_hwnd as *mut core::ffi::c_void);
-                    if let Some((nx, ny, _)) = map_screen_point_to_4095(fhwnd, pt) {
+                    let tw = drag.toolbar_w.load(Ordering::Relaxed);
+                    if let Some((nx, ny, _)) = map_screen_point_to_4095(fhwnd, pt, tw) {
+                        let now = Instant::now();
                         let elapsed_ms = drag.last_sent.elapsed().as_millis();
                         let dx = (nx - drag.last_x).abs();
                         let dy = (ny - drag.last_y).abs();
-                        if elapsed_ms >= 7 && (dx >= 4 || dy >= 4) {
+                        // High-resolution 125Hz streaming (every >=6ms, >=1 unit) for buttery real-phone swipes
+                        if elapsed_ms >= 6 && (dx >= 1 || dy >= 1) {
                             let speed = ((dx * dx + dy * dy) as f64).sqrt()
                                 / (elapsed_ms.max(1) as f64);
-                            // Faster finger glide = slightly lighter pressure & narrower contact pad
-                            let speed_drop = (speed * 2.2).clamp(0.0, 26.0) as i32;
+                            let speed_drop = (speed * 1.9).clamp(0.0, 24.0) as i32;
                             let press =
-                                (rand_i32(&mut drag.seed, 92, 114) - speed_drop).clamp(52, 145);
+                                (rand_i32(&mut drag.seed, 92, 114) - speed_drop).clamp(50, 145);
                             let maj =
-                                (rand_i32(&mut drag.seed, 32, 40) - speed_drop / 3).clamp(20, 48);
+                                (rand_i32(&mut drag.seed, 31, 39) - speed_drop / 3).clamp(20, 48);
                             let minv = (maj - rand_i32(&mut drag.seed, 5, 9)).clamp(14, maj);
                             let _ = drag
                                 .tx
@@ -512,9 +578,14 @@ mod win_frame {
                                     .tx
                                     .send(format!("M 1 {mx} {my} {} {} {}", press - 3, maj - 1, minv));
                             }
+                            drag.moved_dist = drag.moved_dist.saturating_add(dx + dy);
                             drag.last_x = nx;
                             drag.last_y = ny;
-                            drag.last_sent = Instant::now();
+                            drag.last_press = press;
+                            drag.last_maj = maj;
+                            drag.last_min = minv;
+                            drag.last_sent = now;
+                            drag.push_sample(nx, ny, now);
                         }
                     }
                 }
@@ -522,10 +593,51 @@ mod win_frame {
                 return CallNextHookEx(None, code, wparam, lparam);
             }
             WM_LBUTTONUP => {
-                if let Some(drag) = reg.drag.take() {
-                    let _ = drag.tx.send("U 0".to_string());
+                if let Some(mut drag) = reg.drag.take() {
+                    let now = Instant::now();
+                    let fhwnd = HWND(drag.frame_hwnd as *mut core::ffi::c_void);
+                    let tw = drag.toolbar_w.load(Ordering::Relaxed);
+                    if let Some((nx, ny, _)) = map_screen_point_to_4095(fhwnd, pt, tw) {
+                        let step_d = (nx - drag.last_x).abs() + (ny - drag.last_y).abs();
+                        if step_d > 0 {
+                            drag.moved_dist = drag.moved_dist.saturating_add(step_d);
+                            drag.last_x = nx;
+                            drag.last_y = ny;
+                            drag.push_sample(nx, ny, now);
+                        }
+                    }
+                    let total_span = (drag.last_x - drag.start_x).abs()
+                        + (drag.last_y - drag.start_y).abs();
+                    if drag.moved_dist < 42 && total_span < 36 {
+                        // Crisp human tap: organic 1-frame finger pad micro-roll & bloom, then clean lift
+                        let rx = (drag.last_x + rand_i32(&mut drag.seed, -2, 2)).clamp(0, 4095);
+                        let ry = (drag.last_y + rand_i32(&mut drag.seed, -2, 2)).clamp(0, 4095);
+                        let bp = (drag.last_press + rand_i32(&mut drag.seed, 10, 18)).clamp(65, 165);
+                        let bm = (drag.last_maj + rand_i32(&mut drag.seed, 2, 4)).clamp(24, 52);
+                        let bn = (drag.last_min + rand_i32(&mut drag.seed, 1, 3)).clamp(16, bm);
+                        let _ = drag.tx.send(format!("M 0 {rx} {ry} {bp} {bm} {bn}"));
+                        let _ = drag.tx.send("U 0 1".to_string());
+                    } else {
+                        // Real swipe/fling: flush exact final point + velocity lift-off projection, ZERO brake!
+                        let (vx, vy) = drag.release_velocity(now);
+                        let speed = (vx * vx + vy * vy).sqrt();
+                        if speed > 0.35 {
+                            let fx = (drag.last_x as f64 + vx * 4.5).round().clamp(0.0, 4095.0) as i32;
+                            let fy = (drag.last_y as f64 + vy * 4.5).round().clamp(0.0, 4095.0) as i32;
+                            let fp = ((drag.last_press * 68) / 100).clamp(28, 130);
+                            let fm = ((drag.last_maj * 86) / 100).clamp(18, 46);
+                            let fn_ = ((drag.last_min * 86) / 100).clamp(14, fm);
+                            let _ = drag.tx.send(format!("M 0 {fx} {fy} {fp} {fm} {fn_}"));
+                        } else {
+                            let _ = drag.tx.send(format!(
+                                "M 0 {} {} {} {} {}",
+                                drag.last_x, drag.last_y, drag.last_press, drag.last_maj, drag.last_min
+                            ));
+                        }
+                        let _ = drag.tx.send("U 0 0".to_string());
+                    }
                     if drag.pinch_mode {
-                        let _ = drag.tx.send("U 1".to_string());
+                        let _ = drag.tx.send("U 1 0".to_string());
                     }
                     return LRESULT(1);
                 }
@@ -534,7 +646,8 @@ mod win_frame {
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL => {
                 let matched = reg.frames.iter().find(|entry| {
                     let fhwnd = HWND(entry.frame_hwnd as *mut core::ffi::c_void);
-                    if let Some((_, _, inside)) = map_screen_point_to_4095(fhwnd, pt) {
+                    let tw = entry.toolbar_w.load(Ordering::Relaxed);
+                    if let Some((_, _, inside)) = map_screen_point_to_4095(fhwnd, pt, tw) {
                         inside && hit_belongs_to_frame(pt, entry)
                     } else {
                         false
@@ -544,7 +657,8 @@ mod win_frame {
                     return CallNextHookEx(None, code, wparam, lparam);
                 };
                 let fhwnd = HWND(entry.frame_hwnd as *mut core::ffi::c_void);
-                let Some((nx, ny, _)) = map_screen_point_to_4095(fhwnd, pt) else {
+                let tw = entry.toolbar_w.load(Ordering::Relaxed);
+                let Some((nx, ny, _)) = map_screen_point_to_4095(fhwnd, pt, tw) else {
                     return CallNextHookEx(None, code, wparam, lparam);
                 };
 
@@ -552,8 +666,8 @@ mod win_frame {
                     WM_LBUTTONDOWN => {
                         let _ = PostMessageW(Some(fhwnd), WM_APP_FOCUS_CHILD, WPARAM(0), LPARAM(0));
                         let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                        let press = rand_i32(&mut reg.rng, 78, 108);
-                        let maj = rand_i32(&mut reg.rng, 30, 40);
+                        let press = rand_i32(&mut reg.rng, 74, 102);
+                        let maj = rand_i32(&mut reg.rng, 29, 39);
                         let minv = (maj - rand_i32(&mut reg.rng, 5, 9)).clamp(16, maj);
                         let _ = entry
                             .tx
@@ -565,14 +679,24 @@ mod win_frame {
                                 .tx
                                 .send(format!("D 1 {mx} {my} {} {} {}", press - 4, maj - 2, minv));
                         }
+                        let now = Instant::now();
                         let seed = next_rand(&mut reg.rng);
                         reg.drag = Some(DragState {
                             frame_hwnd: entry.frame_hwnd,
+                            toolbar_w: entry.toolbar_w.clone(),
                             tx: entry.tx.clone(),
                             pinch_mode: ctrl_down,
+                            start_x: nx,
+                            start_y: ny,
+                            moved_dist: 0,
                             last_x: nx,
                             last_y: ny,
-                            last_sent: Instant::now(),
+                            last_press: press,
+                            last_maj: maj,
+                            last_min: minv,
+                            last_sent: now,
+                            samples: [(nx, ny, now); 5],
+                            sample_count: 1,
                             seed,
                         });
                         return LRESULT(1);
@@ -588,23 +712,33 @@ mod win_frame {
                         return LRESULT(1);
                     }
                     WM_MOUSEWHEEL => {
-                        // Convert mouse wheel notch into a genuine human Bezier thumb flick!
-                        if reg.last_wheel_at.elapsed() >= Duration::from_millis(145) {
+                        // Proportional, interruptible human thumb scroll (smooth 18% single notch, accelerates to 28% on rapid wheel)
+                        let gap_ms = reg.last_wheel_at.elapsed().as_millis();
+                        if gap_ms >= 65 {
+                            if gap_ms < 230 {
+                                reg.wheel_burst = reg.wheel_burst.saturating_add(1).min(4);
+                            } else {
+                                reg.wheel_burst = 0;
+                            }
                             reg.last_wheel_at = Instant::now();
                             let delta = ((info.mouseData >> 16) & 0xFFFF) as i16;
-                            let cx = nx.clamp(900, 3200);
+                            let cx = nx.clamp(750, 3350);
+                            let cy = ny.clamp(1200, 2900);
+                            let base_dist = if reg.wheel_burst >= 2 { 1140 } else { 760 };
+                            let jitter = rand_i32(&mut reg.rng, -65, 65);
+                            let dur = if reg.wheel_burst >= 2 {
+                                rand_i32(&mut reg.rng, 120, 155)
+                            } else {
+                                rand_i32(&mut reg.rng, 145, 185)
+                            };
                             if delta < 0 {
-                                // Wheel down -> swipe finger UP (next video / scroll down)
-                                let y1 = 2950 + rand_i32(&mut reg.rng, -160, 160);
-                                let y2 = 1080 + rand_i32(&mut reg.rng, -160, 160);
-                                let dur = rand_i32(&mut reg.rng, 185, 245);
-                                let _ = entry.tx.send(format!("S {cx} {y1} {cx} {y2} {dur}"));
+                                // Wheel down -> flick thumb UP (scroll down / next TikTok video)
+                                let dy = -(base_dist + jitter);
+                                let _ = entry.tx.send(format!("W {cx} {cy} {dy} {dur}"));
                             } else if delta > 0 {
-                                // Wheel up -> swipe finger DOWN (previous video / scroll up)
-                                let y1 = 1120 + rand_i32(&mut reg.rng, -160, 160);
-                                let y2 = 2980 + rand_i32(&mut reg.rng, -160, 160);
-                                let dur = rand_i32(&mut reg.rng, 185, 245);
-                                let _ = entry.tx.send(format!("S {cx} {y1} {cx} {y2} {dur}"));
+                                // Wheel up -> flick thumb DOWN (scroll up / previous video)
+                                let dy = base_dist + jitter;
+                                let _ = entry.tx.send(format!("W {cx} {cy} {dy} {dur}"));
                             }
                         }
                         return LRESULT(1);
@@ -707,15 +841,461 @@ mod win_frame {
     struct FrameWndState {
         name: String,
         model_label: String,
+        ready_title: String,
         started: Instant,
         percent: Arc<AtomicU8>,
         stage: Arc<Mutex<String>>,
         anchor_out: Arc<Mutex<Option<(i32, i32)>>>,
         embedded_child: Option<HWND>,
         embedded_pid: Option<u32>,
+        serial: Option<String>,
         touch_port: Option<u16>,
         touch_tx: Option<mpsc::Sender<String>>,
         last_title_pct: i32,
+        last_title_text: String,
+        status_flash: Arc<Mutex<Option<(String, Instant)>>>,
+        hovered_btn: Option<ToolbarAction>,
+        pressed_btn: Option<ToolbarAction>,
+        pinned: bool,
+        muted: bool,
+        ime_visible: bool,
+        rotated_landscape: bool,
+        collapsed: bool,
+        tracking_leave: bool,
+        toolbar_w_shared: Arc<AtomicI32>,
+    }
+
+    impl FrameWndState {
+        fn sidebar_w(&self) -> i32 {
+            if self.collapsed {
+                TOOLBAR_COLLAPSED_WIDTH
+            } else {
+                TOOLBAR_WIDTH
+            }
+        }
+    }
+
+    fn set_flash_status(flash: &Arc<Mutex<Option<(String, Instant)>>>, msg: impl Into<String>) {
+        if let Ok(mut g) = flash.lock() {
+            *g = Some((msg.into(), Instant::now() + Duration::from_millis(2400)));
+        }
+    }
+
+    unsafe fn sync_frame_title(hwnd: HWND, st: &mut FrameWndState) {
+        if st.embedded_child.is_none() {
+            let pct = st.percent.load(Ordering::SeqCst).min(100) as i32;
+            if pct != st.last_title_pct {
+                st.last_title_pct = pct;
+                let txt = format!("{} • {}%", st.name, pct);
+                if txt != st.last_title_text {
+                    st.last_title_text = txt.clone();
+                    let t = to_wide(&txt);
+                    let _ = SetWindowTextW(hwnd, PCWSTR(t.as_ptr()));
+                }
+            }
+            return;
+        }
+        let flash_text = st.status_flash.lock().ok().and_then(|mut g| {
+            if let Some((ref msg, exp)) = *g {
+                if Instant::now() < exp {
+                    return Some(msg.clone());
+                }
+                *g = None;
+            }
+            None
+        });
+        let desired = if let Some(msg) = flash_text {
+            format!("{} • {}", st.name, msg)
+        } else if let Some(btn) = st.hovered_btn {
+            format!(
+                "{} • {}",
+                st.name,
+                btn.tooltip(st.pinned, st.muted, st.collapsed)
+            )
+        } else {
+            st.ready_title.clone()
+        };
+        if desired != st.last_title_text {
+            st.last_title_text = desired.clone();
+            let t = to_wide(&desired);
+            let _ = SetWindowTextW(hwnd, PCWSTR(t.as_ptr()));
+        }
+    }
+
+    unsafe fn invalidate_toolbar_rect(hwnd: HWND, st: &FrameWndState) {
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc).is_ok() {
+            let cw = (rc.right - rc.left).max(1);
+            let sw = st.sidebar_w();
+            let bar_rc = RECT {
+                left: (cw - sw).max(0),
+                top: 0,
+                right: cw,
+                bottom: rc.bottom,
+            };
+            let _ = InvalidateRect(Some(hwnd), Some(&bar_rc), false);
+        }
+    }
+
+    unsafe fn resize_embedded_child(hwnd: HWND, st: &FrameWndState) {
+        if let Some(child) = st.embedded_child {
+            let mut rc = RECT::default();
+            if GetClientRect(hwnd, &mut rc).is_ok() {
+                let cw = (rc.right - rc.left).max(1);
+                let ch = (rc.bottom - rc.top).max(1);
+                let screen_w = (cw - st.sidebar_w()).max(1);
+                let _ = SetWindowPos(
+                    child,
+                    None,
+                    0,
+                    0,
+                    screen_w,
+                    ch,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    unsafe fn toggle_toolbar_collapse(hwnd: HWND, st: &mut FrameWndState) {
+        let old_sw = st.sidebar_w();
+        st.collapsed = !st.collapsed;
+        let new_sw = st.sidebar_w();
+        st.toolbar_w_shared.store(new_sw, Ordering::Relaxed);
+        st.hovered_btn = None;
+        st.pressed_btn = None;
+
+        let delta_w = new_sw - old_sw;
+        let mut wrc = RECT::default();
+        if GetWindowRect(hwnd, &mut wrc).is_ok() {
+            let new_w = (wrc.right - wrc.left + delta_w).max(240);
+            let cur_h = (wrc.bottom - wrc.top).max(320);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                new_w,
+                cur_h,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        resize_embedded_child(hwnd, st);
+        set_flash_status(
+            &st.status_flash,
+            if st.collapsed {
+                "Đã ẩn thanh công cụ (Ctrl+B để mở lại)"
+            } else {
+                "Đã hiện thanh công cụ"
+            },
+        );
+        sync_frame_title(hwnd, st);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+
+    fn paste_clipboard_via_kbd(tx: &mpsc::Sender<String>) -> bool {
+        let clip = unsafe { read_windows_clipboard_text() };
+        let Some(clip) = clip else {
+            return false;
+        };
+        let tx_paste = tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx_paste.send("KU 29".to_string());
+            let _ = tx_paste.send("KU 97".to_string());
+            for ch in clip.chars().take(512) {
+                if let Some((code, shift)) = ascii_char_to_linux_key(ch) {
+                    if shift {
+                        let _ = tx_paste.send("KD 42".to_string());
+                    }
+                    let _ = tx_paste.send(format!("KD {code}"));
+                    std::thread::sleep(Duration::from_millis(6));
+                    let _ = tx_paste.send(format!("KU {code}"));
+                    if shift {
+                        let _ = tx_paste.send("KU 42".to_string());
+                    }
+                    std::thread::sleep(Duration::from_millis(6));
+                }
+            }
+        });
+        true
+    }
+
+    unsafe fn execute_toolbar_action(hwnd: HWND, st: &mut FrameWndState, action: ToolbarAction) {
+        let serial_opt = st.serial.clone();
+        let flash = st.status_flash.clone();
+        let phone_name = st.name.clone();
+
+        match action {
+            ToolbarAction::ToggleCollapse => {
+                toggle_toolbar_collapse(hwnd, st);
+            }
+            ToolbarAction::Pin => {
+                st.pinned = !st.pinned;
+                let z = if st.pinned { HWND_TOPMOST } else { HWND_NOTOPMOST };
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(z),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                set_flash_status(
+                    &flash,
+                    if st.pinned { "Đã ghim luôn nổi ✓" } else { "Đã bỏ ghim cửa sổ" },
+                );
+                sync_frame_title(hwnd, st);
+                invalidate_toolbar_rect(hwnd, st);
+            }
+            ToolbarAction::Keyboard => {
+                st.ime_visible = !st.ime_visible;
+                let v = if st.ime_visible { "1" } else { "0" };
+                let _ = SetFocus(Some(hwnd));
+                if let Some(ser) = serial_opt {
+                    std::thread::spawn(move || {
+                        let _ = adb::adb_shell_timeout(
+                            &ser,
+                            &["settings", "put", "secure", "show_ime_with_hard_keyboard", v],
+                            5,
+                        );
+                    });
+                }
+                set_flash_status(
+                    &flash,
+                    if st.ime_visible {
+                        "Bàn phím ảo: Bật (hỗ trợ Ctrl+V)"
+                    } else {
+                        "Bàn phím ảo: Tắt (gõ trực tiếp phím PC)"
+                    },
+                );
+                sync_frame_title(hwnd, st);
+            }
+            ToolbarAction::InstallApk => {
+                let Some(ser) = serial_opt else {
+                    set_flash_status(&flash, "Chờ máy khởi động xong...");
+                    sync_frame_title(hwnd, st);
+                    return;
+                };
+                let owner_raw = hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    let owner = HWND(owner_raw as *mut core::ffi::c_void);
+                    let files = phone_toolbar::win_bar::pick_files_native(
+                        owner,
+                        "Chọn file APK cần cài",
+                        &[("Android Package (*.apk)", "*.apk")],
+                        false,
+                    );
+                    let Some(apk) = files.first() else {
+                        return;
+                    };
+                    set_flash_status(&flash, "Đang cài APK...");
+                    match adb::adb_install_apk(&ser, &apk.to_string_lossy()) {
+                        Ok(_) => set_flash_status(&flash, "Đã cài APK ✓"),
+                        Err(_) => set_flash_status(&flash, "Lỗi cài APK"),
+                    }
+                });
+            }
+            ToolbarAction::AddMedia => {
+                let Some(ser) = serial_opt else {
+                    set_flash_status(&flash, "Chờ máy khởi động xong...");
+                    sync_frame_title(hwnd, st);
+                    return;
+                };
+                let owner_raw = hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    let owner = HWND(owner_raw as *mut core::ffi::c_void);
+                    let files = phone_toolbar::win_bar::pick_files_native(
+                        owner,
+                        "Chọn ảnh hoặc video thêm vào máy",
+                        &[(
+                            "Ảnh & Video",
+                            "*.jpg;*.jpeg;*.png;*.webp;*.gif;*.mp4;*.mov;*.mkv",
+                        )],
+                        true,
+                    );
+                    if files.is_empty() {
+                        return;
+                    }
+                    set_flash_status(&flash, "Đang chép ảnh/video vào máy...");
+                    match phone_toolbar::win_bar::push_media_files_to_phone(&ser, &files) {
+                        Ok(n) => set_flash_status(&flash, format!("Đã thêm {n} tệp vào Thư viện ✓")),
+                        Err(_) => set_flash_status(&flash, "Lỗi thêm tệp media"),
+                    }
+                });
+            }
+            ToolbarAction::Camera => {
+                if let Some(ser) = serial_opt {
+                    set_flash_status(&flash, "Đang mở Camera...");
+                    sync_frame_title(hwnd, st);
+                    std::thread::spawn(move || {
+                        let _ = adb::adb_shell_timeout(
+                            &ser,
+                            &["am", "start", "-a", "android.media.action.STILL_IMAGE_CAMERA"],
+                            6,
+                        );
+                    });
+                }
+            }
+            ToolbarAction::Screenshot => {
+                let Some(ser) = serial_opt else {
+                    set_flash_status(&flash, "Chờ máy khởi động xong...");
+                    sync_frame_title(hwnd, st);
+                    return;
+                };
+                set_flash_status(&flash, "Đang chụp màn hình...");
+                sync_frame_title(hwnd, st);
+                std::thread::spawn(move || {
+                    match phone_toolbar::win_bar::capture_screenshot_to_pictures(&ser, &phone_name) {
+                        Ok(_) => set_flash_status(&flash, "Đã lưu ảnh chụp ✓"),
+                        Err(_) => set_flash_status(&flash, "Lỗi chụp màn hình"),
+                    }
+                });
+            }
+            ToolbarAction::MuteToggle => {
+                st.muted = !st.muted;
+                let vol = if st.muted { "0" } else { "10" };
+                if let Some(ser) = serial_opt {
+                    std::thread::spawn(move || {
+                        let _ = adb::adb_shell_timeout(
+                            &ser,
+                            &["cmd", "media_session", "volume", "--stream", "3", "--set", vol],
+                            6,
+                        );
+                    });
+                }
+                set_flash_status(
+                    &flash,
+                    if st.muted { "Đã tắt tiếng" } else { "Đã bật tiếng ✓" },
+                );
+                sync_frame_title(hwnd, st);
+                invalidate_toolbar_rect(hwnd, st);
+            }
+            ToolbarAction::VolumeUp => {
+                if let Some(ref tx) = st.touch_tx {
+                    let _ = tx.send("K 115".to_string());
+                } else if let Some(ser) = serial_opt {
+                    std::thread::spawn(move || {
+                        let _ = adb::adb_shell_timeout(&ser, &["input", "keyevent", "24"], 5);
+                    });
+                }
+                set_flash_status(&flash, "Tăng âm lượng +");
+                sync_frame_title(hwnd, st);
+            }
+            ToolbarAction::VolumeDown => {
+                if let Some(ref tx) = st.touch_tx {
+                    let _ = tx.send("K 114".to_string());
+                } else if let Some(ser) = serial_opt {
+                    std::thread::spawn(move || {
+                        let _ = adb::adb_shell_timeout(&ser, &["input", "keyevent", "25"], 5);
+                    });
+                }
+                set_flash_status(&flash, "Giảm âm lượng -");
+                sync_frame_title(hwnd, st);
+            }
+            ToolbarAction::Settings => {
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let cw = (rc.right - rc.left).max(1);
+                let ch = (rc.bottom - rc.top).max(1);
+                let layout = phone_toolbar::compute_button_layout(ch, false);
+                let anchor_y = layout
+                    .iter()
+                    .find(|b| b.action == ToolbarAction::Settings)
+                    .map(|b| b.y)
+                    .unwrap_or(ch / 2);
+                let mut pt = POINT {
+                    x: (cw - st.sidebar_w()).max(0),
+                    y: anchor_y,
+                };
+                let _ = ClientToScreen(hwnd, &mut pt);
+                let cmd = phone_toolbar::win_bar::show_settings_popup(hwnd, pt);
+                match cmd {
+                    phone_toolbar::win_bar::MENU_ANDROID_SETTINGS => {
+                        if let Some(ser) = serial_opt {
+                            set_flash_status(&flash, "Mở Cài đặt Android...");
+                            std::thread::spawn(move || {
+                                let _ = adb::adb_shell_timeout(
+                                    &ser,
+                                    &["am", "start", "-a", "android.settings.SETTINGS"],
+                                    6,
+                                );
+                            });
+                        }
+                    }
+                    phone_toolbar::win_bar::MENU_ROTATE_TOGGLE => {
+                        st.rotated_landscape = !st.rotated_landscape;
+                        let rot = if st.rotated_landscape { "1" } else { "0" };
+                        if let Some(ser) = serial_opt {
+                            set_flash_status(
+                                &flash,
+                                if st.rotated_landscape {
+                                    "Xoay ngang"
+                                } else {
+                                    "Xoay dọc"
+                                },
+                            );
+                            std::thread::spawn(move || {
+                                let _ = adb::adb_shell_timeout(
+                                    &ser,
+                                    &["settings", "put", "system", "accelerometer_rotation", "0"],
+                                    5,
+                                );
+                                let _ = adb::adb_shell_timeout(
+                                    &ser,
+                                    &["settings", "put", "system", "user_rotation", rot],
+                                    5,
+                                );
+                            });
+                        }
+                    }
+                    phone_toolbar::win_bar::MENU_PASTE_CLIPBOARD => {
+                        if let Some(ref tx) = st.touch_tx {
+                            if paste_clipboard_via_kbd(tx) {
+                                set_flash_status(&flash, "Đã dán từ Clipboard ✓");
+                            } else {
+                                set_flash_status(&flash, "Clipboard đang trống");
+                            }
+                        }
+                    }
+                    phone_toolbar::win_bar::MENU_OPEN_SCREENSHOTS => {
+                        let out_dir = phone_toolbar::screenshot_output_dir();
+                        let _ = std::fs::create_dir_all(&out_dir);
+                        let _ = std::process::Command::new("explorer.exe").arg(out_dir).spawn();
+                    }
+                    phone_toolbar::win_bar::MENU_TOGGLE_TOOLBAR => {
+                        toggle_toolbar_collapse(hwnd, st);
+                    }
+                    _ => {}
+                }
+                sync_frame_title(hwnd, st);
+            }
+            ToolbarAction::Back => {
+                if let Some(ref tx) = st.touch_tx {
+                    let _ = tx.send("K 158".to_string());
+                } else if let Some(ser) = serial_opt {
+                    std::thread::spawn(move || {
+                        let _ = adb::adb_shell_timeout(&ser, &["input", "keyevent", "4"], 5);
+                    });
+                }
+            }
+            ToolbarAction::Home => {
+                if let Some(ref tx) = st.touch_tx {
+                    let _ = tx.send("K 172".to_string());
+                } else if let Some(ser) = serial_opt {
+                    std::thread::spawn(move || {
+                        let _ = adb::adb_shell_timeout(&ser, &["input", "keyevent", "3"], 5);
+                    });
+                }
+            }
+            ToolbarAction::Recents => {
+                if let Some(ser) = serial_opt {
+                    std::thread::spawn(move || {
+                        let _ = adb::adb_shell_timeout(&ser, &["input", "keyevent", "187"], 5);
+                    });
+                }
+            }
+        }
     }
 
     unsafe fn paint_loading_canvas(hwnd: HWND, st: &FrameWndState) {
@@ -725,8 +1305,10 @@ mod win_frame {
         let _ = GetClientRect(hwnd, &mut rc);
         let w = (rc.right - rc.left).max(1);
         let h = (rc.bottom - rc.top).max(1);
+        let sw = st.sidebar_w();
+        let screen_w = (w - sw).max(120);
 
-        // Double-buffered offscreen bitmap for zero-flicker smooth progress animation
+        // Double-buffered offscreen bitmap for zero-flicker smooth progress animation + right toolbar
         let mem_dc = CreateCompatibleDC(Some(hdc));
         let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
         let old_bmp = SelectObject(mem_dc, HGDIOBJ(mem_bmp.0));
@@ -736,9 +1318,9 @@ mod win_frame {
         let _ = FillRect(mem_dc, &rc, bg);
         let _ = DeleteObject(HGDIOBJ(bg.0));
 
-        // Centered elevated dark status card (#181C22 + subtle border #2A313D)
-        let card_x = 24;
-        let card_w = (w - 48).max(180);
+        // Centered elevated dark status card inside the left phone screen pane (#181C22 + border #2A313D)
+        let card_x = 20;
+        let card_w = (screen_w - 40).max(160);
         let card_y = (h / 2) - 135;
         let card_h = 260;
         let card_brush = CreateSolidBrush(COLORREF(0x00221C18));
@@ -907,7 +1489,63 @@ mod win_frame {
         let _ = DeleteObject(HGDIOBJ(f_stage.0));
         let _ = DeleteObject(HGDIOBJ(f_meta.0));
 
+        // Paint QTV-style right sidebar rail on the right edge
+        let bar_params = phone_toolbar::win_bar::ToolbarRenderParams {
+            x_offset: (w - sw).max(0),
+            height: h,
+            hovered: st.hovered_btn,
+            pressed: st.pressed_btn,
+            pinned: st.pinned,
+            muted: st.muted,
+            collapsed: st.collapsed,
+        };
+        phone_toolbar::win_bar::paint_toolbar(mem_dc, &bar_params);
+
         let _ = BitBlt(hdc, 0, 0, w, h, Some(mem_dc), 0, 0, SRCCOPY);
+        SelectObject(mem_dc, old_bmp);
+        let _ = DeleteObject(HGDIOBJ(mem_bmp.0));
+        let _ = DeleteDC(mem_dc);
+        let _ = EndPaint(hwnd, &ps);
+    }
+
+    unsafe fn paint_live_toolbar(hwnd: HWND, st: &FrameWndState) {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let cw = (rc.right - rc.left).max(1);
+        let ch = (rc.bottom - rc.top).max(1);
+        let sw = st.sidebar_w();
+        let bar_x = (cw - sw).max(0);
+
+        // Fill any exposed left margin darkly
+        if ps.rcPaint.left < bar_x {
+            let left_rc = RECT {
+                left: ps.rcPaint.left,
+                top: ps.rcPaint.top,
+                right: bar_x.min(ps.rcPaint.right),
+                bottom: ps.rcPaint.bottom,
+            };
+            let bg = CreateSolidBrush(COLORREF(0x00161311));
+            let _ = FillRect(hdc, &left_rc, bg);
+            let _ = DeleteObject(HGDIOBJ(bg.0));
+        }
+
+        // Double-buffer paint the right QTV-style sidebar rail (zero flicker!)
+        let mem_dc = CreateCompatibleDC(Some(hdc));
+        let mem_bmp = CreateCompatibleBitmap(hdc, sw, ch);
+        let old_bmp = SelectObject(mem_dc, HGDIOBJ(mem_bmp.0));
+        let bar_params = phone_toolbar::win_bar::ToolbarRenderParams {
+            x_offset: 0,
+            height: ch,
+            hovered: st.hovered_btn,
+            pressed: st.pressed_btn,
+            pinned: st.pinned,
+            muted: st.muted,
+            collapsed: st.collapsed,
+        };
+        phone_toolbar::win_bar::paint_toolbar(mem_dc, &bar_params);
+        let _ = BitBlt(hdc, bar_x, 0, sw, ch, Some(mem_dc), 0, 0, SRCCOPY);
         SelectObject(mem_dc, old_bmp);
         let _ = DeleteObject(HGDIOBJ(mem_bmp.0));
         let _ = DeleteDC(mem_dc);
@@ -926,13 +1564,8 @@ mod win_frame {
             WM_TIMER => {
                 if !ptr.is_null() {
                     let st = &mut *ptr;
+                    sync_frame_title(hwnd, st);
                     if st.embedded_child.is_none() {
-                        let pct = st.percent.load(Ordering::SeqCst).min(100) as i32;
-                        if pct != st.last_title_pct {
-                            st.last_title_pct = pct;
-                            let t = to_wide(&format!("{} • {}%", st.name, pct));
-                            let _ = SetWindowTextW(hwnd, PCWSTR(t.as_ptr()));
-                        }
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                 }
@@ -953,21 +1586,118 @@ mod win_frame {
             WM_SIZE => {
                 if !ptr.is_null() {
                     let st = &*ptr;
-                    if let Some(child) = st.embedded_child {
-                        let mut rc = RECT::default();
-                        if GetClientRect(hwnd, &mut rc).is_ok() {
-                            let cw = (rc.right - rc.left).max(1);
-                            let ch = (rc.bottom - rc.top).max(1);
-                            let _ = SetWindowPos(
-                                child,
-                                None,
-                                0,
-                                0,
-                                cw,
-                                ch,
-                                SWP_NOZORDER | SWP_NOACTIVATE,
-                            );
+                    resize_embedded_child(hwnd, st);
+                    invalidate_toolbar_rect(hwnd, st);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_MOUSEMOVE => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    if !st.tracking_leave {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&mut tme);
+                        st.tracking_leave = true;
+                    }
+                    let mx = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let mut rc = RECT::default();
+                    if GetClientRect(hwnd, &mut rc).is_ok() {
+                        let cw = (rc.right - rc.left).max(1);
+                        let ch = (rc.bottom - rc.top).max(1);
+                        let sw = st.sidebar_w();
+                        let bar_x = (cw - sw).max(0);
+                        let hit = if mx >= bar_x {
+                            phone_toolbar::hit_test_toolbar(mx - bar_x, my, ch, st.collapsed)
+                        } else {
+                            None
+                        };
+                        if hit != st.hovered_btn {
+                            st.hovered_btn = hit;
+                            sync_frame_title(hwnd, st);
+                            invalidate_toolbar_rect(hwnd, st);
                         }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE_MSG => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    st.tracking_leave = false;
+                    if st.hovered_btn.is_some() || st.pressed_btn.is_some() {
+                        st.hovered_btn = None;
+                        st.pressed_btn = None;
+                        sync_frame_title(hwnd, st);
+                        invalidate_toolbar_rect(hwnd, st);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_SETCURSOR => {
+                if !ptr.is_null() && ((lparam.0 & 0xFFFF) as u32) == 1 {
+                    let st = &*ptr;
+                    if st.hovered_btn.is_some() {
+                        if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
+                            SetCursor(Some(hand));
+                            return LRESULT(1);
+                        }
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_LBUTTONDOWN => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    let mx = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let mut rc = RECT::default();
+                    if GetClientRect(hwnd, &mut rc).is_ok() {
+                        let cw = (rc.right - rc.left).max(1);
+                        let ch = (rc.bottom - rc.top).max(1);
+                        let sw = st.sidebar_w();
+                        let bar_x = (cw - sw).max(0);
+                        if mx >= bar_x {
+                            let hit = phone_toolbar::hit_test_toolbar(mx - bar_x, my, ch, st.collapsed);
+                            st.pressed_btn = hit;
+                            st.hovered_btn = hit;
+                            invalidate_toolbar_rect(hwnd, st);
+                            return LRESULT(0);
+                        }
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_LBUTTONUP => {
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    let mx = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let prev_pressed = st.pressed_btn.take();
+                    let mut rc = RECT::default();
+                    if GetClientRect(hwnd, &mut rc).is_ok() {
+                        let cw = (rc.right - rc.left).max(1);
+                        let ch = (rc.bottom - rc.top).max(1);
+                        let sw = st.sidebar_w();
+                        let bar_x = (cw - sw).max(0);
+                        if mx >= bar_x {
+                            let hit = phone_toolbar::hit_test_toolbar(mx - bar_x, my, ch, st.collapsed);
+                            invalidate_toolbar_rect(hwnd, st);
+                            if let Some(action) = hit {
+                                if prev_pressed.is_none() || prev_pressed == Some(action) {
+                                    execute_toolbar_action(hwnd, st, action);
+                                }
+                            }
+                            return LRESULT(0);
+                        }
+                    }
+                    if prev_pressed.is_some() {
+                        invalidate_toolbar_rect(hwnd, st);
                     }
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -992,34 +1722,18 @@ mod win_frame {
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 if !ptr.is_null() {
-                    let st = &*ptr;
+                    let st = &mut *ptr;
+                    let vk = wparam.0 as u32;
+                    let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                    // Ctrl+B -> Collapse/Expand QTV-style phone sidebar toolbar
+                    if vk == 0x42 && ctrl_down && msg == WM_KEYDOWN {
+                        toggle_toolbar_collapse(hwnd, st);
+                        return LRESULT(0);
+                    }
                     if let Some(ref tx) = st.touch_tx {
-                        let vk = wparam.0 as u32;
-                        let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                         // Ctrl+V -> paste Windows clipboard text cleanly via Keyboard K380
-                        if vk == 0x56 && ctrl_down && msg == WM_KEYDOWN {
-                            if let Some(clip) = read_windows_clipboard_text() {
-                                let tx_paste = tx.clone();
-                                std::thread::spawn(move || {
-                                    let _ = tx_paste.send("KU 29".to_string());
-                                    let _ = tx_paste.send("KU 97".to_string());
-                                    for ch in clip.chars().take(512) {
-                                        if let Some((code, shift)) = ascii_char_to_linux_key(ch) {
-                                            if shift {
-                                                let _ = tx_paste.send("KD 42".to_string());
-                                            }
-                                            let _ = tx_paste.send(format!("KD {code}"));
-                                            std::thread::sleep(Duration::from_millis(6));
-                                            let _ = tx_paste.send(format!("KU {code}"));
-                                            if shift {
-                                                let _ = tx_paste.send("KU 42".to_string());
-                                            }
-                                            std::thread::sleep(Duration::from_millis(6));
-                                        }
-                                    }
-                                });
-                                return LRESULT(0);
-                            }
+                        if vk == 0x56 && ctrl_down && msg == WM_KEYDOWN && paste_clipboard_via_kbd(tx) {
+                            return LRESULT(0);
                         }
                         if let Some(linux_code) = win_vk_to_linux_key(vk, lparam.0) {
                             let _ = tx.send(format!("KD {linux_code}"));
@@ -1047,8 +1761,10 @@ mod win_frame {
                     let st = &*ptr;
                     if st.embedded_child.is_none() {
                         paint_loading_canvas(hwnd, st);
-                        return LRESULT(0);
+                    } else {
+                        paint_live_toolbar(hwnd, st);
                     }
+                    return LRESULT(0);
                 }
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
@@ -1156,7 +1872,7 @@ mod win_frame {
                 bottom: DEFAULT_CLIENT_H,
             };
             let _ = AdjustWindowRectEx(&mut win_rc, style, false, Default::default());
-            let w = (win_rc.right - win_rc.left).max(320);
+            let w = (win_rc.right - win_rc.left).max(345);
             let h = (win_rc.bottom - win_rc.top).max(660);
 
             let mut work = RECT::default();
@@ -1169,14 +1885,15 @@ mod win_frame {
             .is_ok()
             {
                 (
-                    work.right - w - 42,
+                    work.right - w - 36,
                     work.top + ((work.bottom - work.top - h).max(20)) / 2,
                 )
             } else {
                 (120, 80)
             };
 
-            let title_w = to_wide(&format!("{phone_name} • 2%"));
+            let init_title = format!("{phone_name} • 2%");
+            let title_w = to_wide(&init_title);
             let Ok(hwnd) = CreateWindowExW(
                 Default::default(),
                 PCWSTR(class_w.as_ptr()),
@@ -1194,7 +1911,9 @@ mod win_frame {
                 return;
             };
 
+            let toolbar_w_shared = Arc::new(AtomicI32::new(TOOLBAR_WIDTH));
             let state = Box::new(FrameWndState {
+                ready_title: format!("{phone_name} ✓"),
                 name: phone_name,
                 model_label,
                 started: Instant::now(),
@@ -1203,9 +1922,21 @@ mod win_frame {
                 anchor_out: h_thread.anchor_pos.clone(),
                 embedded_child: None,
                 embedded_pid: None,
+                serial: None,
                 touch_port: None,
                 touch_tx: None,
                 last_title_pct: 2,
+                last_title_text: init_title,
+                status_flash: Arc::new(Mutex::new(None)),
+                hovered_btn: None,
+                pressed_btn: None,
+                pinned: false,
+                muted: false,
+                ime_visible: true,
+                rotated_landscape: false,
+                collapsed: false,
+                tracking_leave: false,
+                toolbar_w_shared: toolbar_w_shared.clone(),
             });
             let state_ptr = Box::into_raw(state);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -1274,7 +2005,7 @@ mod win_frame {
                 // Check for scrcpy embed handoff
                 if !attached {
                     let pending = h_thread.attach_req.lock().ok().and_then(|mut g| g.take());
-                    if let Some((scrcpy_pid, touch_port, title_ready)) = pending {
+                    if let Some((scrcpy_pid, touch_port, serial_opt, title_ready)) = pending {
                         let mut found_child = None;
                         for _ in 0..120 {
                             if let Some(ch) = find_visible_window_for_pid(scrcpy_pid) {
@@ -1307,26 +2038,31 @@ mod win_frame {
 
                             let _ = SetParent(child_hwnd, Some(hwnd));
 
+                            let st = &mut *state_ptr;
+                            let sw = st.sidebar_w();
                             let mut crc = RECT::default();
                             let _ = GetClientRect(hwnd, &mut crc);
                             let cw = (crc.right - crc.left).max(1);
                             let ch = (crc.bottom - crc.top).max(1);
+                            let screen_w = (cw - sw).max(1);
                             let _ = SetWindowPos(
                                 child_hwnd,
                                 None,
                                 0,
                                 0,
-                                cw,
+                                screen_w,
                                 ch,
                                 SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
                             );
 
+                            st.ready_title = title_ready.clone();
+                            st.last_title_text = title_ready.clone();
                             let ready_w = to_wide(&title_ready);
                             let _ = SetWindowTextW(hwnd, PCWSTR(ready_w.as_ptr()));
 
-                            let st = &mut *state_ptr;
                             st.embedded_child = Some(child_hwnd);
                             st.embedded_pid = Some(scrcpy_pid);
+                            st.serial = serial_opt;
                             st.touch_port = touch_port;
 
                             if let Some(tp) = touch_port {
@@ -1339,6 +2075,7 @@ mod win_frame {
                                     reg.frames.push(ActiveFrameEntry {
                                         frame_hwnd: raw,
                                         child_hwnd: child_hwnd.0 as isize,
+                                        toolbar_w: toolbar_w_shared.clone(),
                                         tx,
                                     });
                                 }

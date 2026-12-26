@@ -122,7 +122,25 @@ static int active_slot_count(void) {
     return c;
 }
 
-/* Ensure /dev/input/eventN exists for every /sys/class/input/eventN (Redroid ueventd guard). */
+static int is_virtual_qemu_input(const char *ev_name) {
+    char np[192];
+    snprintf(np, sizeof(np), "/sys/class/input/%s/device/name", ev_name);
+    FILE *f = fopen(np, "r");
+    if (!f) return 0;
+    char buf[128] = {0};
+    int hide = 0;
+    if (fgets(buf, sizeof(buf), f)) {
+        if (strstr(buf, "QEMU") != NULL ||
+            strstr(buf, "Virtio") != NULL ||
+            strstr(buf, "Power Button") != NULL) {
+            hide = 1;
+        }
+    }
+    fclose(f);
+    return hide;
+}
+
+/* Ensure /dev/input/eventN exists for real/uinput devices while hiding synthetic QEMU virtio nodes. */
 static void sync_dev_input_nodes(void) {
     mkdir("/dev/input", 0755);
     DIR *dir = opendir("/sys/class/input");
@@ -132,6 +150,10 @@ static void sync_dev_input_nodes(void) {
         if (strncmp(de->d_name, "event", 5) != 0) continue;
         char dev_path[128];
         snprintf(dev_path, sizeof(dev_path), "/dev/input/%s", de->d_name);
+        if (is_virtual_qemu_input(de->d_name)) {
+            unlink(dev_path);
+            continue;
+        }
         struct stat st;
         if (stat(dev_path, &st) == 0) {
             chmod(dev_path, 0660);
@@ -428,12 +450,38 @@ static double smoothstep(double t) {
     return t * t * (3.0 - 2.0 * t);
 }
 
-/* Native 120Hz human Bezier thumb flick / swipe with natural curvature & pressure bell curve */
-static void do_human_swipe(int tfd, int x1, int y1, int x2, int y2, int dur_ms) {
+static int64_t monotonic_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000LL + (int64_t)(ts.tv_nsec / 1000L);
+}
+
+typedef struct {
+    int active;
+    int64_t start_us;
+    int64_t dur_us;
+    int64_t last_step_us;
+    double p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y;
+    int peak_p;
+    int base_maj;
+    int base_min;
+    int flick_profile;
+} SwipeAnim;
+
+static SwipeAnim g_anim;
+
+static void cancel_swipe_anim(int tfd) {
+    if (g_anim.active) {
+        g_anim.active = 0;
+        slot_up(tfd, 0, 0);
+    }
+}
+
+/* Starts a non-blocking 160Hz cubic-Bezier thumb swipe/scroll driven inside the main poll() loop. */
+static void start_swipe_anim(int tfd, int x1, int y1, int x2, int y2, int dur_ms, int flick_profile) {
+    cancel_swipe_anim(tfd);
     release_all_slots(tfd);
-    dur_ms = clamp_int(dur_ms, 60, 3500);
-    int steps = clamp_int(dur_ms / 8, 10, 120);
-    long base_step_us = ((long)dur_ms * 1000L) / steps;
+    dur_ms = clamp_int(dur_ms, 55, 3500);
 
     double dx = (double)(x2 - x1);
     double dy = (double)(y2 - y1);
@@ -441,51 +489,72 @@ static void do_human_swipe(int tfd, int x1, int y1, int x2, int y2, int dur_ms) 
     if (dist < 1.0) dist = 1.0;
     double nx = -dy / dist;
     double ny = dx / dist;
-    double arc = dist * rand_range(0.03, 0.11);
-    if (arc < 10.0) arc = 10.0;
-    if (arc > 180.0) arc = 180.0;
+    double arc = dist * rand_range(0.025, 0.085);
+    if (arc < 8.0) arc = 8.0;
+    if (arc > 140.0) arc = 140.0;
     if (xorshift32() & 1u) arc = -arc;
 
-    double p0x = x1 + rand_range(-5.0, 5.0);
-    double p0y = y1 + rand_range(-5.0, 5.0);
-    double p3x = x2 + rand_range(-6.0, 6.0);
-    double p3y = y2 + rand_range(-6.0, 6.0);
-    double p1x = p0x + dx * rand_range(0.24, 0.36) + nx * arc;
-    double p1y = p0y + dy * rand_range(0.24, 0.36) + ny * arc;
-    double p2x = p0x + dx * rand_range(0.64, 0.78) + nx * arc * 0.65;
-    double p2y = p0y + dy * rand_range(0.64, 0.78) + ny * arc * 0.65;
+    g_anim.p0x = clamp_int(x1 + (int)rand_range(-4.0, 4.0), 0, ABS_MAX_COORD);
+    g_anim.p0y = clamp_int(y1 + (int)rand_range(-4.0, 4.0), 0, ABS_MAX_COORD);
+    g_anim.p3x = clamp_int(x2 + (int)rand_range(-5.0, 5.0), 0, ABS_MAX_COORD);
+    g_anim.p3y = clamp_int(y2 + (int)rand_range(-5.0, 5.0), 0, ABS_MAX_COORD);
+    g_anim.p1x = g_anim.p0x + dx * rand_range(0.24, 0.36) + nx * arc;
+    g_anim.p1y = g_anim.p0y + dy * rand_range(0.24, 0.36) + ny * arc;
+    g_anim.p2x = g_anim.p0x + dx * rand_range(0.64, 0.78) + nx * arc * 0.6;
+    g_anim.p2y = g_anim.p0y + dy * rand_range(0.64, 0.78) + ny * arc * 0.6;
+    g_anim.peak_p = (int)rand_range(86.0, 124.0);
+    g_anim.base_maj = (int)rand_range(30.0, 40.0);
+    g_anim.base_min = g_anim.base_maj - (int)rand_range(5.0, 9.0);
+    g_anim.flick_profile = flick_profile;
+    g_anim.start_us = monotonic_us();
+    g_anim.dur_us = (int64_t)dur_ms * 1000LL;
+    g_anim.last_step_us = g_anim.start_us;
+    g_anim.active = 1;
 
-    int peak_p = (int)rand_range(88.0, 128.0);
-    int base_maj = (int)rand_range(30.0, 42.0);
-    int base_min = base_maj - (int)rand_range(5.0, 10.0);
+    int p0 = clamp_int((g_anim.peak_p * 65) / 100, 32, 220);
+    slot_down(tfd, 0, (int)lround(g_anim.p0x), (int)lround(g_anim.p0y),
+              p0, g_anim.base_maj - 4, g_anim.base_min - 3, 0);
+}
 
-    for (int i = 0; i <= steps; i++) {
-        double raw_t = (double)i / (double)steps;
-        double t = smoothstep(raw_t);
-        double u = 1.0 - t;
-        double bx = u*u*u*p0x + 3*u*u*t*p1x + 3*u*t*t*p2x + t*t*t*p3x;
-        double by = u*u*u*p0y + 3*u*u*t*p1y + 3*u*t*t*p2y + t*t*t*p3y;
-        if (i > 0 && i < steps) {
-            bx += rand_range(-2.5, 2.5);
-            by += rand_range(-2.5, 2.5);
-        }
-        double bell = sin(3.14159265 * raw_t);
-        if (bell < 0.28) bell = 0.28;
-        int press = clamp_int((int)(peak_p * bell), 24, 240);
-        int maj = clamp_int((int)(base_maj * (0.82 + 0.28 * bell)), 14, 180);
-        int minv = clamp_int((int)(base_min * (0.82 + 0.28 * bell)), 10, 160);
+static void tick_swipe_anim(int tfd) {
+    if (!g_anim.active) return;
+    int64_t now = monotonic_us();
+    if (now - g_anim.last_step_us < 5500) return;
+    g_anim.last_step_us = now;
 
-        if (i == 0) {
-            slot_down(tfd, 0, (int)lround(bx), (int)lround(by), press, maj, minv, 1);
-        } else {
-            slot_move(tfd, 0, (int)lround(bx), (int)lround(by), press, maj, minv);
-        }
-        if (i < steps) {
-            long jitter = (long)rand_range(-1200.0, 1800.0);
-            sleep_us(base_step_us + jitter);
-        }
+    double raw_t = (double)(now - g_anim.start_us) / (double)g_anim.dur_us;
+    int done = raw_t >= 1.0;
+    if (raw_t > 1.0) raw_t = 1.0;
+    if (raw_t < 0.0) raw_t = 0.0;
+
+    /* Flick profile keeps strong launch-to-release velocity for silky Android VelocityTracker inertia. */
+    double t = g_anim.flick_profile
+        ? (0.28 * raw_t + 0.72 * (1.0 - (1.0 - raw_t) * (1.0 - raw_t)))
+        : smoothstep(raw_t);
+    double u = 1.0 - t;
+    double bx = u*u*u*g_anim.p0x + 3*u*u*t*g_anim.p1x + 3*u*t*t*g_anim.p2x + t*t*t*g_anim.p3x;
+    double by = u*u*u*g_anim.p0y + 3*u*u*t*g_anim.p1y + 3*u*t*t*g_anim.p2y + t*t*t*g_anim.p3y;
+    if (!done) {
+        bx += rand_range(-1.8, 1.8);
+        by += rand_range(-1.8, 1.8);
     }
-    slot_up(tfd, 0, 1);
+    double bell = sin(3.14159265 * raw_t);
+    if (bell < 0.35) bell = 0.35;
+    int press = clamp_int((int)(g_anim.peak_p * bell), 30, 235);
+    int maj = clamp_int((int)(g_anim.base_maj * (0.84 + 0.24 * bell)), 14, 180);
+    int minv = clamp_int((int)(g_anim.base_min * (0.84 + 0.24 * bell)), 10, 160);
+
+    slot_move(tfd, 0, (int)lround(bx), (int)lround(by), press, maj, minv);
+    if (done) {
+        g_anim.active = 0;
+        /* Lift immediately without stationary brake so Android VelocityTracker keeps full fling velocity! */
+        slot_up(tfd, 0, 0);
+    }
+}
+
+/* Native 120Hz human Bezier thumb flick / swipe (non-blocking) */
+static void do_human_swipe(int tfd, int x1, int y1, int x2, int y2, int dur_ms) {
+    start_swipe_anim(tfd, x1, y1, x2, y2, dur_ms, 1);
 }
 
 static void do_human_tap(int tfd, int x, int y, int hold_ms) {
@@ -558,12 +627,14 @@ static void do_key_tap(int kfd, int code) {
 static void handle_line(int tfd, int kfd, int kbd_fd, const char *line) {
     int a = 0, b = 0, c = 0, d = 0, e = 0, f = 0;
     if (line[0] == 'D' && line[1] == ' ') {
+        cancel_swipe_anim(tfd);
         int n = sscanf(line + 2, "%d %d %d %d %d %d", &a, &b, &c, &d, &e, &f);
         if (n >= 3) {
             if (n < 4) d = 88;
             if (n < 5) e = 34;
             if (n < 6) f = 26;
-            slot_down(tfd, a, b, c, d, e, f, 1);
+            /* Zero-latency interactive touchdown (no blocking ramp sleep!) */
+            slot_down(tfd, a, b, c, d, e, f, 0);
         }
     } else if (line[0] == 'M' && line[1] == ' ') {
         int n = sscanf(line + 2, "%d %d %d %d %d %d", &a, &b, &c, &d, &e, &f);
@@ -574,22 +645,36 @@ static void handle_line(int tfd, int kfd, int kbd_fd, const char *line) {
             slot_move(tfd, a, b, c, d, e, f);
         }
     } else if (line[0] == 'U' && line[1] == ' ') {
-        if (sscanf(line + 2, "%d", &a) == 1) {
-            slot_up(tfd, a, 1);
+        int n = sscanf(line + 2, "%d %d", &a, &b);
+        if (n >= 1) {
+            /* Default taper=0 preserves full VelocityTracker fling inertia on mouse swipes! */
+            int taper = (n >= 2) ? (b != 0) : 0;
+            slot_up(tfd, a, taper);
         }
     } else if (line[0] == 'S' && line[1] == ' ') {
         int n = sscanf(line + 2, "%d %d %d %d %d", &a, &b, &c, &d, &e);
         if (n >= 4) {
-            if (n < 5) e = 220;
+            if (n < 5) e = 175;
             do_human_swipe(tfd, a, b, c, d, e);
         }
+    } else if (line[0] == 'W' && line[1] == ' ') {
+        /* Smooth proportional mouse-wheel thumb scroll: W <x> <y> <dy> <dur_ms> */
+        int n = sscanf(line + 2, "%d %d %d %d", &a, &b, &c, &d);
+        if (n >= 3) {
+            if (n < 4) d = 140;
+            int y1 = clamp_int(b - c / 2, 420, 3680);
+            int y2 = clamp_int(y1 + c, 280, 3820);
+            start_swipe_anim(tfd, clamp_int(a, 500, 3600), y1, clamp_int(a, 500, 3600), y2, d, 1);
+        }
     } else if (line[0] == 'T' && line[1] == ' ') {
+        cancel_swipe_anim(tfd);
         int n = sscanf(line + 2, "%d %d %d", &a, &b, &c);
         if (n >= 2) {
             if (n < 3) c = 85;
             do_human_tap(tfd, a, b, c);
         }
     } else if (line[0] == 'P' && line[1] == ' ') {
+        cancel_swipe_anim(tfd);
         int n = sscanf(line + 2, "%d %d %d %d %d", &a, &b, &c, &d, &e);
         if (n >= 4) {
             if (n < 5) e = 320;
@@ -610,6 +695,7 @@ static void handle_line(int tfd, int kfd, int kbd_fd, const char *line) {
             do_key_tap(kfd, a);
         }
     } else if (line[0] == 'R') {
+        cancel_swipe_anim(tfd);
         release_all_slots(tfd);
         release_all_keys(kbd_fd);
     }
@@ -700,12 +786,14 @@ int main(void) {
             pf.fd = pfd;
             pf.events = POLLIN;
             pf.revents = 0;
-            int pr = poll(&pf, 1, 2000);
+            int wait_ms = g_anim.active ? 6 : 2000;
+            int pr = poll(&pf, 1, wait_ms);
             if (pr < 0) {
                 if (errno == EINTR) continue;
                 break;
             }
             if (pr == 0) {
+                tick_swipe_anim(tfd);
                 continue;
             }
             if (pf.revents & (POLLERR | POLLNVAL)) {
@@ -713,6 +801,7 @@ int main(void) {
             }
             if (pf.revents & POLLHUP) {
                 /* Host disconnected TCP client; release any active finger/keys & wait briefly */
+                cancel_swipe_anim(tfd);
                 release_all_slots(tfd);
                 release_all_keys(kbd_fd);
                 sleep_us(50000);
@@ -721,6 +810,7 @@ int main(void) {
             ssize_t n = read(pfd, rbuf, sizeof(rbuf));
             if (n <= 0) {
                 if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+                cancel_swipe_anim(tfd);
                 release_all_slots(tfd);
                 release_all_keys(kbd_fd);
                 sleep_us(50000);
@@ -739,6 +829,7 @@ int main(void) {
                     line[llen++] = ch;
                 }
             }
+            tick_swipe_anim(tfd);
         }
         release_all_slots(tfd);
         release_all_keys(kbd_fd);

@@ -8,6 +8,7 @@ pub mod mcp;
 pub mod phone_apps;
 pub mod phone_frame;
 pub mod phone_runtime;
+pub mod phone_toolbar;
 pub mod phones;
 pub mod profiles;
 pub mod proxies;
