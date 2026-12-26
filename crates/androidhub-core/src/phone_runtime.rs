@@ -233,7 +233,6 @@ pub fn build_scrcpy_args_ex(
         title.to_string(),
         "--window-height".to_string(),
         "660".to_string(),
-        "--stay-awake".to_string(),
     ];
     if embedded_real_touch {
         args.push("--mouse=disabled".to_string());
@@ -535,11 +534,18 @@ struct PresetProps {
     soc_model: &'static str,
     fingerprint: &'static str,
     description: &'static str,
+    build_id: &'static str,
     display_id: &'static str,
     flavor: &'static str,
     incremental: &'static str,
     sec_patch: &'static str,
     baseband: &'static str,
+    ril_impl: &'static str,
+}
+
+pub fn preset_modem_meta(preset: &str) -> (&'static str, &'static str) {
+    let p = get_preset_props(preset);
+    (p.baseband, p.soc_model)
 }
 
 fn get_preset_props(preset: &str) -> PresetProps {
@@ -553,15 +559,17 @@ fn get_preset_props(preset: &str) -> PresetProps {
             name: "peridot_global",
             board: "peridot",
             platform: "pineapple",
-            soc_mfg: "Qualcomm",
+            soc_mfg: "QTI",
             soc_model: "SM8635",
-            fingerprint: "POCO/peridot_global/peridot:15/AQ3A.240912.001/OS2.0.102.0.VNPMIXM:user/release-keys",
-            description: "peridot_global-user 15 AQ3A.240912.001 OS2.0.102.0.VNPMIXM release-keys",
-            display_id: "AQ3A.240912.001",
+            fingerprint: "POCO/peridot_global/peridot:14/UKQ1.240116.001/V816.0.9.0.UNPMIXM:user/release-keys",
+            description: "peridot_global-user 14 UKQ1.240116.001 V816.0.9.0.UNPMIXM release-keys",
+            build_id: "UKQ1.240116.001",
+            display_id: "UKQ1.240116.001",
             flavor: "peridot_global-user",
-            incremental: "OS2.0.102.0.VNPMIXM",
-            sec_patch: "2025-04-01",
+            incremental: "V816.0.9.0.UNPMIXM",
+            sec_patch: "2024-09-01",
             baseband: ".1-00137-PINEAPPLE_GEN_PACK-1.58652.8.62031.3",
+            ril_impl: "Qualcomm RIL 1.0",
         },
         "lab-d" => PresetProps {
             display_name: "Galaxy S23 Ultra",
@@ -572,15 +580,17 @@ fn get_preset_props(preset: &str) -> PresetProps {
             name: "dm3qxxx",
             board: "kalama",
             platform: "kalama",
-            soc_mfg: "Qualcomm",
+            soc_mfg: "QTI",
             soc_model: "SM8550",
-            fingerprint: "samsung/dm3qxxx/dm3q:15/AP3A.240905.015.A2/S918BXXU8DYD9:user/release-keys",
-            description: "dm3qxxx-user 15 AP3A.240905.015.A2 S918BXXU8DYD9 release-keys",
-            display_id: "AP3A.240905.015.A2",
+            fingerprint: "samsung/dm3qxxx/dm3q:14/UP1A.231005.007/S918BXXS6CXJ1:user/release-keys",
+            description: "dm3qxxx-user 14 UP1A.231005.007 S918BXXS6CXJ1 release-keys",
+            build_id: "UP1A.231005.007",
+            display_id: "UP1A.231005.007.S918BXXS6CXJ1",
             flavor: "dm3qxxx-user",
-            incremental: "S918BXXU8DYD9",
-            sec_patch: "2025-04-01",
-            baseband: "S918BXXU8DYD9",
+            incremental: "S918BXXS6CXJ1",
+            sec_patch: "2024-10-01",
+            baseband: "S918BXXS6CXJ1",
+            ril_impl: "Samsung RIL v3.0",
         },
         _ => PresetProps {
             display_name: "Galaxy A52 5G",
@@ -591,15 +601,17 @@ fn get_preset_props(preset: &str) -> PresetProps {
             name: "a52xqxx",
             board: "lito",
             platform: "lito",
-            soc_mfg: "Qualcomm",
+            soc_mfg: "QTI",
             soc_model: "SM7225",
-            fingerprint: "samsung/a52xqxx/a52xq:15/AP3A.240905.015.A2/A526BXXS9GYC1:user/release-keys",
-            description: "a52xqxx-user 15 AP3A.240905.015.A2 A526BXXS9GYC1 release-keys",
-            display_id: "AP3A.240905.015.A2",
+            fingerprint: "samsung/a52xqxx/a52xq:14/UP1A.231005.007/A526BXXS8GXE1:user/release-keys",
+            description: "a52xqxx-user 14 UP1A.231005.007 A526BXXS8GXE1 release-keys",
+            build_id: "UP1A.231005.007",
+            display_id: "UP1A.231005.007.A526BXXS8GXE1",
             flavor: "a52xqxx-user",
-            incremental: "A526BXXS9GYC1",
-            sec_patch: "2025-03-01",
-            baseband: "A526BXXS9GYC1",
+            incremental: "A526BXXS8GXE1",
+            sec_patch: "2024-05-01",
+            baseband: "A526BXXS8GXE1",
+            ril_impl: "Samsung RIL v3.0",
         },
     }
 }
@@ -802,14 +814,17 @@ pub fn compute_identity_signature(data_root: &Path, phone: &phones::PhoneProfile
     let mnc = sim.get("mnc").and_then(|v| v.as_str()).unwrap_or(def_mnc);
     let dev_serial = sim.get("serial").and_then(|v| v.as_str()).unwrap_or("AH7788991122");
     let up = phones::resolve_phone_uptime_profile(data_root, phone);
+    let batt = phones::resolve_phone_battery_profile(data_root, phone);
     let (wifi_mac, bt_mac, _, _) = phones::resolve_phone_wifi_macs(phone);
     let storage_gib = crate::qemu_runner::preset_storage_gib(&phone.preset);
 
     let payload = format!(
-        "ah-early-v12|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|berberis-0.2.3",
+        "ah-early-v14|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|berberis-0.2.3",
         phone.preset,
         p.model,
         p.fingerprint,
+        p.display_id,
+        p.baseband,
         dev_serial,
         phone.locale,
         phone.timezone,
@@ -818,6 +833,7 @@ pub fn compute_identity_signature(data_root: &Path, phone: &phones::PhoneProfile
         mnc,
         phone.arm_mode,
         up.boot_epoch_sec,
+        batt.cycle_count,
         wifi_mac,
         bt_mac,
         storage_gib,
@@ -841,7 +857,16 @@ pub fn build_early_boot_rc() -> &'static str {
     r#"on post-fs-data
     exec - root root -- /system/bin/sh /vendor/bin/ah_early_boot.sh
     setprop service.adb.root 1
+    setprop service.adb.tcp.port 5555
     start ah_touchd
+
+on property:apexd.status=ready
+    stop adbd
+    start ah_dbg
+
+on property:init.svc.adbd=running
+    stop adbd
+    start ah_dbg
 
 on property:init.svc.console=running
     stop console
@@ -851,6 +876,12 @@ on property:init.svc.vendor.bluetooth-1-1=running
 
 on property:init.svc.vendor.bluetooth-1-1=restarting
     stop vendor.bluetooth-1-1
+
+service ah_dbg /apex/com.android.adbd/bin/adbd --root_seclabel=u:r:su:s0
+    class late_start
+    disabled
+    user root
+    group root shell log readproc
 
 service ah_touchd /vendor/bin/ah-touchd
     user root
@@ -1009,6 +1040,23 @@ fn apply_identity_with_resetprop(
     for fp in fp_parts {
         lines.push(format!("$RP {fp} '{}'", p.fingerprint));
     }
+    // Overwrite all partition build metadata so zero AOSP/eng.frank build IDs leak in Settings or getprop
+    let build_part_prefixes = [
+        "ro.system",
+        "ro.vendor",
+        "ro.product",
+        "ro.odm",
+        "ro.system_ext",
+        "ro.bootimage",
+        "ro.system_dlkm",
+        "ro.vendor_dlkm",
+    ];
+    for pref in build_part_prefixes {
+        lines.push(format!("$RP {pref}.build.version.incremental '{}'", p.incremental));
+        lines.push(format!("$RP {pref}.build.id '{}'", p.build_id));
+        lines.push(format!("$RP {pref}.build.type 'user'"));
+        lines.push(format!("$RP {pref}.build.tags 'release-keys'"));
+    }
 
     let mut static_kv: Vec<(&str, &str)> = vec![
         ("ro.product.board", p.board),
@@ -1018,15 +1066,21 @@ fn apply_identity_with_resetprop(
         ("ro.build.characteristics", "default"),
         ("ro.build.description", p.description),
         ("ro.build.display.id", p.display_id),
-        ("ro.build.id", p.display_id),
+        ("ro.build.id", p.build_id),
         ("ro.build.flavor", p.flavor),
         ("ro.build.product", p.device),
         ("ro.build.type", "user"),
         ("ro.build.tags", "release-keys"),
         ("ro.build.version.incremental", p.incremental),
         ("ro.build.version.security_patch", p.sec_patch),
+        ("ro.vendor.build.security_patch", p.sec_patch),
+        ("ro.boot.verifiedbootstate", "green"),
+        ("ro.boot.flash.locked", "1"),
+        ("ro.boot.vbmeta.device_state", "locked"),
+        ("ro.boot.veritymode", "enforcing"),
+        ("bluetooth.device.default_name", p.display_name),
         ("gsm.version.baseband", p.baseband),
-        ("gsm.version.ril-impl", "Qualcomm RIL 1.0"),
+        ("gsm.version.ril-impl", p.ril_impl),
     ];
     if !is_redroid {
         // Keep ro.hardware.egl=emulation & gralloc/vulkan=ranchu so RenderThread stays 100% stable on AVD.
@@ -1073,7 +1127,7 @@ fn apply_identity_with_resetprop(
     lines.push(format!("$RP ro.boot.serialno '{dev_serial}'"));
     lines.push(format!("$RP persist.sys.locale '{}'", phone.locale));
     lines.push(format!("$RP persist.sys.timezone '{}'", phone.timezone));
-    lines.push("$RP gsm.sim.state 'READY'".to_string());
+    lines.push("$RP gsm.sim.state 'LOADED'".to_string());
     lines.push(format!("$RP gsm.sim.operator.alpha '{sim_op}'"));
     lines.push(format!("$RP gsm.operator.alpha '{sim_op}'"));
     lines.push(format!("$RP gsm.sim.operator.numeric '{mcc}{mnc}'"));
@@ -1175,7 +1229,43 @@ fn apply_identity_with_resetprop(
         ));
         lines.push(format!("$RP ro.boot.wifimacaddr '{wifi_mac}'"));
         lines.push(format!("$RP persist.vendor.wifi.mac '{wifi_mac}'"));
+        lines.push(format!("$RP ro.boot.btmacaddr '{bt_mac}'"));
         lines.push(format!("$RP vendor.bt.rootcanal_mac_address '{bt_mac}'"));
+        // Seed native Linux /sys/class/power_supply tmpfs BEFORE vendor.health-default starts
+        // so Android IHealth HAL & Settings natively report Li-ion health, design capacity, and cycle_count (100-300).
+        // Use umask 022 + explicit 0755/0644 perms because init exec runs with umask 077 while healthd runs as uid=1000 (system).
+        let batt = phones::resolve_phone_battery_profile(data_root, phone);
+        let init_cc = (batt.full_uah as u64 * 62) / 100;
+        lines.push("umask 022".to_string());
+        lines.push(
+            "if ! grep -q ' /sys/class/power_supply tmpfs ' /proc/mounts 2>/dev/null; then mount -t tmpfs -o size=2M,mode=0755 tmpfs /sys/class/power_supply 2>/dev/null || true; fi"
+                .to_string(),
+        );
+        lines.push("mkdir -p /sys/class/power_supply/battery /sys/class/power_supply/ac /sys/class/power_supply/usb 2>/dev/null || true".to_string());
+        lines.push(format!(
+            "CYC={}; [ -f /data/local/tmp/ah_battery_cycle ] && CYC=$(cat /data/local/tmp/ah_battery_cycle 2>/dev/null || echo {}); \
+             echo Battery > /sys/class/power_supply/battery/type; \
+             echo 1 > /sys/class/power_supply/battery/present; \
+             echo Good > /sys/class/power_supply/battery/health; \
+             echo Li-ion > /sys/class/power_supply/battery/technology; \
+             echo 62 > /sys/class/power_supply/battery/capacity; \
+             echo Discharging > /sys/class/power_supply/battery/status; \
+             echo 4084000 > /sys/class/power_supply/battery/voltage_now; \
+             echo 302 > /sys/class/power_supply/battery/temp; \
+             echo -345000 > /sys/class/power_supply/battery/current_now; \
+             echo -360000 > /sys/class/power_supply/battery/current_avg; \
+             echo {} > /sys/class/power_supply/battery/charge_full_design; \
+             echo {} > /sys/class/power_supply/battery/charge_full; \
+             echo {init_cc} > /sys/class/power_supply/battery/charge_counter; \
+             echo \"$CYC\" > /sys/class/power_supply/battery/cycle_count; \
+             echo Mains > /sys/class/power_supply/ac/type; \
+             echo 0 > /sys/class/power_supply/ac/online; \
+             echo USB > /sys/class/power_supply/usb/type; \
+             echo 0 > /sys/class/power_supply/usb/online; \
+             chmod 0755 /sys/class/power_supply /sys/class/power_supply/battery /sys/class/power_supply/ac /sys/class/power_supply/usb 2>/dev/null || true; \
+             chmod 0644 /sys/class/power_supply/battery/* /sys/class/power_supply/ac/* /sys/class/power_supply/usb/* 2>/dev/null || true",
+            batt.cycle_count, batt.cycle_count, batt.design_uah, batt.full_uah
+        ));
         // Isolate /system statfs to a realistic 2.4 GB read-only overlay (zero RAM cost, 100% file pass-through)
         // so Android 14 StorageManagerService (`statfs(/system) + statfs(/data)`) never double-counts /data!
         lines.push("if [ -f /system/lib64/libndk_translation.so ] && ! grep -q ' /system overlay ' /proc/mounts 2>/dev/null; then mkdir -p /mnt/ah_sysstat 2>/dev/null || true; mount -t tmpfs -o size=2400M tmpfs /mnt/ah_sysstat 2>/dev/null || true; mount -t overlay overlay -o ro,lowerdir=/mnt/ah_sysstat:/system /system 2>/dev/null || true; fi".to_string());
@@ -1210,9 +1300,12 @@ fn apply_identity_with_resetprop(
         lines.push(format!("$RP ro.product.marketname '{}'", p.display_name));
         lines.push(format!("$RP ro.product.system.marketname '{}'", p.display_name));
         lines.push(format!("$RP ro.product.vendor.marketname '{}'", p.display_name));
-        lines.push("$RP ro.kernel.qemu '0'".to_string());
-        lines.push("$RP ro.boot.qemu '0'".to_string());
-        lines.push("$RP ro.kernel.android.qemud '0'".to_string());
+        // Keep ro.boot.qemu=1 & ro.kernel.qemu=1 during early boot so libcuttlefish-ril-2.so opens
+        // /dev/ah_modem serial vport cleanly instead of looping on AF_VSOCK; ah_post_boot_root.sh
+        // deletes these props right after RIL completes SIM registration!
+        lines.push("$RP ro.boot.qemu '1'".to_string());
+        lines.push("$RP ro.kernel.qemu '1'".to_string());
+        lines.push("$RP --delete ro.kernel.android.qemud 2>/dev/null || true".to_string());
         lines.push("$RP --delete init.svc.goldfish-logcat 2>/dev/null || true".to_string());
         lines.push(format!("$RP ro.ah.identity_sig '{id_sig}'"));
     }
@@ -1360,7 +1453,9 @@ fn reapply_post_zygote_sim_props(data_root: &Path, serial: &str, phone: &phones:
     let script = format!(
         "#!/system/bin/sh\n\
          RP=/vendor/bin/resetprop; [ -x \"$RP\" ] || RP=/data/local/tmp/resetprop\n\
-         $RP -n gsm.sim.state 'READY'\n\
+         $RP -n gsm.sim.state 'LOADED'\n\
+         $RP -n gsm.version.baseband '{}'\n\
+         $RP -n gsm.version.ril-impl '{}'\n\
          $RP -n gsm.sim.operator.alpha '{sim_op}'\n\
          $RP -n gsm.operator.alpha '{sim_op}'\n\
          $RP -n gsm.sim.operator.numeric '{mcc}{mnc}'\n\
@@ -1377,13 +1472,15 @@ fn reapply_post_zygote_sim_props(data_root: &Path, serial: &str, phone: &phones:
          $RP ro.runtime.firstboot '{boot_epoch_ms}'\n\
          $RP -n persist.sys.boot.reason.history 'reboot,ota,{}'\n\
          settings put global boot_count '{}' 2>/dev/null || true\n\
-         $RP ro.kernel.qemu '0'\n\
-         $RP ro.boot.qemu '0'\n\
-         $RP ro.kernel.android.qemud '0'\n\
+         $RP --delete ro.kernel.qemu 2>/dev/null || true\n\
+         $RP --delete ro.boot.qemu 2>/dev/null || true\n\
+         $RP --delete ro.kernel.android.qemud 2>/dev/null || true\n\
          $RP --delete ro.boot.qemu.avd_name 2>/dev/null || true\n\
          $RP --delete ro.boot.qemu.gltransport.name 2>/dev/null || true\n\
          $RP --delete init.svc.goldfish-logcat 2>/dev/null || true\n\
          {avd_stabilizer}",
+        p.baseband,
+        p.ril_impl,
         p.display_name,
         p.display_name,
         p.display_name,
@@ -1412,9 +1509,25 @@ fn reapply_post_zygote_sim_props(data_root: &Path, serial: &str, phone: &phones:
 
 /// Generates an on-device battery simulation daemon:
 /// - Starts at `initial_level` (random 15%-95%).
-/// - Discharges naturally until <= 15%, then plugs in AC charger (`ac=1`, `status=2`).
-/// - Charges naturally until >= 95%, then unplugs (`ac=0`, `status=3`) and repeats forever.
+/// - Discharges naturally until <= 15%, then plugs in charger (`ac/online=1`, `Charging`).
+/// - Charges naturally until >= 95%, then unplugs (`ac/online=0`, `Discharging`), increments `cycle_count`, and repeats.
+/// - On `qemu-redroid` (`native_sysfs = true`), drives `/sys/class/power_supply/battery/*` directly so Android's
+///   native `IHealth` HAL & `dumpsys battery` expose real `cycle_count` (100-300), `Li-ion`, `Good`, design/aged
+///   capacity, and voltage/current WITHOUT the `dumpsys battery set` (`UPDATES STOPPED`) hack.
 pub fn build_battery_daemon_script(initial_level: u8) -> String {
+    let default_batt = phones::BatteryProfile {
+        cycle_count: 185,
+        design_uah: 4_500_000,
+        full_uah: 4_347_000,
+    };
+    build_battery_daemon_script_ex(initial_level, default_batt, false)
+}
+
+pub fn build_battery_daemon_script_ex(
+    initial_level: u8,
+    battery: phones::BatteryProfile,
+    native_sysfs: bool,
+) -> String {
     let (init_block, lvl_expr, chg_expr) = if initial_level == 0 {
         (
             "R0=$(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -d ' \\n')\n\
@@ -1428,6 +1541,118 @@ pub fn build_battery_daemon_script(initial_level: u8) -> String {
         let chg = if lvl <= 15 { 1 } else { 0 };
         ("", lvl.to_string(), chg.to_string())
     };
+    let design_uah = battery.design_uah;
+    let full_uah = battery.full_uah;
+    let init_cycle = battery.cycle_count.clamp(100, 500);
+
+    if native_sysfs {
+        return format!(
+            "#!/system/bin/sh\n\
+             umask 022\n\
+             PIDFILE=/data/local/tmp/ah_battery_sim.pid\n\
+             CYCFILE=/data/local/tmp/ah_battery_cycle\n\
+             if [ -f \"$PIDFILE\" ]; then\n\
+               OLD=$(cat \"$PIDFILE\" 2>/dev/null)\n\
+               [ -n \"$OLD\" ] && kill \"$OLD\" 2>/dev/null || true\n\
+             fi\n\
+             {init_block}\
+             NEED_HEALTH_RESTART=0\n\
+             if ! grep -q ' /sys/class/power_supply tmpfs ' /proc/mounts 2>/dev/null; then\n\
+               mount -t tmpfs -o size=2M,mode=0755 tmpfs /sys/class/power_supply 2>/dev/null || true\n\
+               NEED_HEALTH_RESTART=1\n\
+             fi\n\
+             mkdir -p /sys/class/power_supply/battery /sys/class/power_supply/ac /sys/class/power_supply/usb 2>/dev/null || true\n\
+             CYC={init_cycle}\n\
+             if [ -f \"$CYCFILE\" ]; then\n\
+               SAVED=$(cat \"$CYCFILE\" 2>/dev/null)\n\
+               [ -n \"$SAVED\" ] && [ \"$SAVED\" -ge 100 ] 2>/dev/null && CYC=$SAVED\n\
+             else\n\
+               echo \"$CYC\" > \"$CYCFILE\" 2>/dev/null || true\n\
+             fi\n\
+             write_sysfs_batt() {{\n\
+               L=$1; CHG=$2; CC=$3\n\
+               B=/sys/class/power_supply/battery\n\
+               if [ \"$CHG\" -eq 1 ]; then\n\
+                 ST_STR=Charging; AC_ON=1; MV=$((3760 + L * 7)); TMP=$((335 + (L % 35))); CUR=$((1580000 + (L * 2300))); CAVG=$((1640000 + (L * 1900)))\n\
+               else\n\
+                 ST_STR=Discharging; AC_ON=0; MV=$((3650 + L * 7)); TMP=$((285 + (L % 40))); CUR=$((-310000 - (L * 1200))); CAVG=$((-335000 - (L * 900)))\n\
+               fi\n\
+               UV=$((MV * 1000))\n\
+               CH_CNT=$((({full_uah} / 100) * L))\n\
+               echo Battery > \"$B/type\"\n\
+               echo 1 > \"$B/present\"\n\
+               echo Good > \"$B/health\"\n\
+               echo Li-ion > \"$B/technology\"\n\
+               echo \"$L\" > \"$B/capacity\"\n\
+               echo \"$ST_STR\" > \"$B/status\"\n\
+               echo \"$UV\" > \"$B/voltage_now\"\n\
+               echo \"$TMP\" > \"$B/temp\"\n\
+               echo \"$CUR\" > \"$B/current_now\"\n\
+               echo \"$CAVG\" > \"$B/current_avg\"\n\
+               echo {design_uah} > \"$B/charge_full_design\"\n\
+               echo {full_uah} > \"$B/charge_full\"\n\
+               echo \"$CH_CNT\" > \"$B/charge_counter\"\n\
+               echo \"$CC\" > \"$B/cycle_count\"\n\
+               echo Mains > /sys/class/power_supply/ac/type\n\
+               echo \"$AC_ON\" > /sys/class/power_supply/ac/online\n\
+               echo USB > /sys/class/power_supply/usb/type\n\
+               echo 0 > /sys/class/power_supply/usb/online\n\
+               chmod 0755 /sys/class/power_supply /sys/class/power_supply/battery /sys/class/power_supply/ac /sys/class/power_supply/usb 2>/dev/null || true\n\
+               chmod 0644 /sys/class/power_supply/battery/* /sys/class/power_supply/ac/* /sys/class/power_supply/usb/* 2>/dev/null || true\n\
+             }}\n\
+             write_sysfs_batt \"{lvl_expr}\" \"{chg_expr}\" \"$CYC\"\n\
+             dumpsys battery reset >/dev/null 2>&1 || true\n\
+             if [ \"$NEED_HEALTH_RESTART\" -eq 1 ] || ! dumpsys battery 2>/dev/null | grep -q 'technology: Li-ion'; then\n\
+               setprop ctl.restart vendor.health-default 2>/dev/null || true\n\
+             fi\n\
+             nohup sh -c '\n\
+               umask 022\n\
+               echo $$ > /data/local/tmp/ah_battery_sim.pid\n\
+               LVL=$1; CHG=$2; CYC=$3\n\
+               rand_num() {{ R=$(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -d \" \\n\"); echo \"${{R:-50}}\"; }}\n\
+               while true; do\n\
+                 R=$(rand_num)\n\
+                 if [ \"$CHG\" -eq 0 ]; then\n\
+                   WAIT=$((140 + (R % 91)))\n\
+                   sleep \"$WAIT\"\n\
+                   LVL=$((LVL - 1))\n\
+                   if [ \"$LVL\" -le 15 ]; then\n\
+                     LVL=15\n\
+                     CHG=1\n\
+                   fi\n\
+                 else\n\
+                   WAIT=$((40 + (R % 26)))\n\
+                   sleep \"$WAIT\"\n\
+                   LVL=$((LVL + 1))\n\
+                   if [ \"$LVL\" -ge 95 ]; then\n\
+                     LVL=95\n\
+                     CHG=0\n\
+                     CYC=$((CYC + 1))\n\
+                     echo \"$CYC\" > /data/local/tmp/ah_battery_cycle 2>/dev/null || true\n\
+                   fi\n\
+                 fi\n\
+                 B=/sys/class/power_supply/battery\n\
+                 if [ \"$CHG\" -eq 1 ]; then\n\
+                   ST_STR=Charging; AC_ON=1; MV=$((3760 + LVL * 7)); TMP=$((335 + (LVL % 35))); CUR=$((1580000 + (LVL * 2300))); CAVG=$((1640000 + (LVL * 1900)))\n\
+                 else\n\
+                   ST_STR=Discharging; AC_ON=0; MV=$((3650 + LVL * 7)); TMP=$((285 + (LVL % 40))); CUR=$((-310000 - (LVL * 1200))); CAVG=$((-335000 - (LVL * 900)))\n\
+                 fi\n\
+                 UV=$((MV * 1000))\n\
+                 CH_CNT=$((({full_uah} / 100) * LVL))\n\
+                 echo \"$LVL\" > \"$B/capacity\"\n\
+                 echo \"$ST_STR\" > \"$B/status\"\n\
+                 echo \"$UV\" > \"$B/voltage_now\"\n\
+                 echo \"$TMP\" > \"$B/temp\"\n\
+                 echo \"$CUR\" > \"$B/current_now\"\n\
+                 echo \"$CAVG\" > \"$B/current_avg\"\n\
+                 echo \"$CH_CNT\" > \"$B/charge_counter\"\n\
+                 echo \"$CYC\" > \"$B/cycle_count\"\n\
+                 echo \"$AC_ON\" > /sys/class/power_supply/ac/online\n\
+               done\n\
+             ' ah_batt \"{lvl_expr}\" \"{chg_expr}\" \"$CYC\" </dev/null >/dev/null 2>&1 &\n"
+        );
+    }
+
     format!(
         "#!/system/bin/sh\n\
          PIDFILE=/data/local/tmp/ah_battery_sim.pid\n\
@@ -1898,6 +2123,7 @@ pub fn build_redroid_post_boot_cmd() -> &'static str {
      fi; \
      if [ ! -e /dev/ah_modem ] || [ \"$(getprop vendor.qemu.vport.modem 2>/dev/null)\" != '/dev/ah_modem' ] || [ \"$(getprop init.svc.vendor.ril-daemon 2>/dev/null)\" != 'running' ]; then \
        [ -x /vendor/bin/ah_setup_modem.sh ] && /vendor/bin/ah_setup_modem.sh; \
+       [ -x /vendor/bin/resetprop ] && /vendor/bin/resetprop ro.boot.qemu '1' && /vendor/bin/resetprop ro.kernel.qemu '1'; \
        setprop vendor.qemu.vport.modem /dev/ah_modem; \
        setprop ctl.restart vendor.ril-daemon; \
      fi"
@@ -1963,8 +2189,10 @@ pub fn build_redroid_post_boot_batch_script(
     let iso = phone.country.to_lowercase();
     let p = get_preset_props(&phone.preset);
     let up = phones::resolve_phone_uptime_profile(data_root, phone);
+    let batt = phones::resolve_phone_battery_profile(data_root, phone);
+    let (_wifi_mac, bt_mac, _, _) = phones::resolve_phone_wifi_macs(phone);
     let boot_epoch_ms = up.boot_epoch_sec.saturating_mul(1000);
-    let batt_script = build_battery_daemon_script(init_batt);
+    let batt_script = build_battery_daemon_script_ex(init_batt, batt, true);
     let wifi_script = build_redroid_wifi_script(phone);
     let redroid_cmd = build_redroid_post_boot_cmd();
     let proxy_block = if let Some(port) = local_proxy_port {
@@ -1983,7 +2211,17 @@ pub fn build_redroid_post_boot_batch_script(
            $RP ro.adb.secure '0'\n\
            $RP ro.debuggable '0'\n\
            $RP ro.secure '1'\n\
-           $RP -n gsm.sim.state 'READY'\n\
+           $RP ro.hardware 'qcom'\n\
+           $RP ro.boot.hardware 'qcom'\n\
+           $RP ro.boot.verifiedbootstate 'green'\n\
+           $RP ro.boot.flash.locked '1'\n\
+           $RP ro.boot.vbmeta.device_state 'locked'\n\
+           $RP ro.boot.veritymode 'enforcing'\n\
+           $RP bluetooth.device.default_name '{}'\n\
+           $RP ro.boot.btmacaddr '{bt_mac}'\n\
+           $RP -n gsm.sim.state 'LOADED'\n\
+           $RP -n gsm.version.baseband '{}'\n\
+           $RP -n gsm.version.ril-impl '{}'\n\
            $RP -n gsm.sim.operator.alpha '{sim_op}'\n\
            $RP -n gsm.operator.alpha '{sim_op}'\n\
            $RP -n gsm.sim.operator.numeric '{mcc}{mnc}'\n\
@@ -2001,6 +2239,7 @@ pub fn build_redroid_post_boot_batch_script(
          settings put secure mock_location_coords '{},{}' 2>/dev/null || true\n\
          settings put global device_name '{}' 2>/dev/null || true\n\
          settings put secure bluetooth_name '{}' 2>/dev/null || true\n\
+         settings put secure bluetooth_address '{bt_mac}' 2>/dev/null || true\n\
          settings put global boot_count '{}' 2>/dev/null || true\n\
          settings put global device_provisioned 1 2>/dev/null || true\n\
          settings put secure user_setup_complete 1 2>/dev/null || true\n\
@@ -2018,10 +2257,34 @@ pub fn build_redroid_post_boot_batch_script(
          settings put global window_animation_scale 0.5 2>/dev/null || true\n\
          settings put global transition_animation_scale 0.5 2>/dev/null || true\n\
          settings put global animator_duration_scale 0.5 2>/dev/null || true\n\
-         settings put global stay_on_while_plugged_in 3 2>/dev/null || true\n\
+         settings put global stay_on_while_plugged_in 0 2>/dev/null || true\n\
+         settings put system screen_off_timeout 1800000 2>/dev/null || true\n\
          settings put secure show_ime_with_hard_keyboard 1 2>/dev/null || true\n\
          {proxy_block}\
          {redroid_cmd}\n\
+         # Wait briefly for Cuttlefish RIL to lock onto /dev/ah_modem before scrubbing QEMU props\n\
+         for _r in 1 2 3 4 5 6; do\n\
+           dumpsys isub 2>/dev/null | grep -q 'mSimState\\[0\\]=LOADED' && break\n\
+           sleep 0.5\n\
+         done\n\
+         # Re-assert retail baseband/RIL, scrub QEMU props cleanly, and hide USB debugging once ah_dbg is active\n\
+         if [ -x \"$RP\" ]; then\n\
+           $RP -n gsm.version.baseband '{}'\n\
+           $RP -n gsm.version.ril-impl '{}'\n\
+           $RP -n gsm.sim.state 'LOADED'\n\
+           $RP --delete ro.boot.qemu 2>/dev/null || true\n\
+           $RP --delete ro.kernel.qemu 2>/dev/null || true\n\
+           $RP --delete ro.kernel.android.qemud 2>/dev/null || true\n\
+         fi\n\
+         if [ \"$(getprop init.svc.ah_dbg 2>/dev/null)\" = 'running' ]; then\n\
+           settings put global adb_enabled 0 2>/dev/null || true\n\
+           if [ -x \"$RP\" ]; then\n\
+             $RP -n sys.usb.config 'mtp'\n\
+             $RP -n persist.sys.usb.config 'mtp'\n\
+             $RP -n sys.usb.state 'mtp'\n\
+             $RP --delete service.adb.root 2>/dev/null || true\n\
+           fi\n\
+         fi\n\
          cat > /data/local/tmp/ah_battery_sim.sh << 'EOF_AH_BATT_OUTER'\n\
 {batt_script}\n\
 EOF_AH_BATT_OUTER\n\
@@ -2033,6 +2296,9 @@ EOF_AH_WIFI_OUTER\n\
          chmod 755 /data/local/tmp/ah_wifi_setup.sh\n\
          nohup sh /data/local/tmp/ah_wifi_setup.sh </dev/null >/data/local/tmp/ah_wifi_setup.log 2>&1 &\n\
          while true; do sleep 3600; done\n",
+        p.display_name,
+        p.baseband,
+        p.ril_impl,
         up.boot_epoch_sec,
         phone.timezone,
         phone.timezone,
@@ -2041,6 +2307,8 @@ EOF_AH_WIFI_OUTER\n\
         p.display_name,
         p.display_name,
         up.boot_count,
+        p.baseband,
+        p.ril_impl,
     )
 }
 
@@ -2596,6 +2864,22 @@ mod tests {
 
         let s_rand = build_battery_daemon_script(0);
         assert!(s_rand.contains("INIT_LVL=$((15 +"));
+
+        let native_s = build_battery_daemon_script_ex(
+            64,
+            phones::BatteryProfile {
+                cycle_count: 237,
+                design_uah: 4_500_000,
+                full_uah: 4_293_000,
+            },
+            true,
+        );
+        assert!(native_s.contains("/sys/class/power_supply/battery"));
+        assert!(native_s.contains("CYC=237"));
+        assert!(native_s.contains("echo 4500000 > \"$B/charge_full_design\""));
+        assert!(native_s.contains("echo \"$CC\" > \"$B/cycle_count\""));
+        assert!(native_s.contains("dumpsys battery reset"));
+        assert!(!native_s.contains("dumpsys battery set"));
     }
 
     #[test]
@@ -2688,6 +2972,8 @@ mod tests {
         assert!(rc.contains("on property:init.svc.console=running\n    stop console"));
         assert!(rc.contains("on property:init.svc.vendor.bluetooth-1-1=running\n    stop vendor.bluetooth-1-1"));
         assert!(rc.contains("on property:init.svc.vendor.bluetooth-1-1=restarting\n    stop vendor.bluetooth-1-1"));
+        assert!(rc.contains("service ah_dbg /apex/com.android.adbd/bin/adbd --root_seclabel=u:r:su:s0"));
+        assert!(rc.contains("on property:apexd.status=ready\n    stop adbd\n    start ah_dbg"));
         assert!(rc.contains("service ah_touchd /vendor/bin/ah-touchd"));
         assert!(rc.contains("start ah_touchd"));
         assert!(rc.contains("service ah_post_boot /system/bin/sh /vendor/bin/ah_post_boot_root.sh"));
@@ -2734,12 +3020,19 @@ mod tests {
         let batch = build_redroid_post_boot_batch_script(&tmp, &phone, Some(28100), 64);
         assert!(batch.contains("$RP ro.debuggable '0'"));
         assert!(batch.contains("$RP ro.secure '1'"));
+        assert!(batch.contains("$RP ro.hardware 'qcom'"));
+        assert!(batch.contains("$RP ro.boot.verifiedbootstate 'green'"));
+        assert!(batch.contains("$RP -n gsm.sim.state 'LOADED'"));
+        assert!(batch.contains("bluetooth_address"));
+        assert!(batch.contains("stay_on_while_plugged_in 0"));
+        assert!(batch.contains("adb_enabled 0"));
         assert!(batch.contains("bluetooth_on 0"));
         assert!(batch.contains("private_dns_mode off"));
         assert!(batch.contains("disable_ipv6"));
         assert!(batch.contains("tcp_fastopen"));
         assert!(batch.contains("http_proxy '127.0.0.1:28100'"));
         assert!(batch.contains("nohup sh /data/local/tmp/ah_wifi_setup.sh </dev/null"));
+        assert!(batch.contains("/sys/class/power_supply"));
         assert!(batch.contains("\"64\""));
         let _ = std::fs::remove_dir_all(&tmp);
     }

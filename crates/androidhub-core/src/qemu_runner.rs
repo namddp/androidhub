@@ -785,8 +785,8 @@ pub fn build_qemu_launch_args_with_gpu_mode(
             "24069PC21G",
             "peridot",
             "Xiaomi",
-            "OS2.0.102.0.VNPMIXM",
-            "04/01/2025",
+            "V816.0.9.0.UNPMIXM",
+            "09/01/2024",
         ),
         "lab-d" => (
             1080,
@@ -796,8 +796,8 @@ pub fn build_qemu_launch_args_with_gpu_mode(
             "SM-S918B",
             "GalaxyS23Ultra",
             "Samsung",
-            "S918BXXS8CYBD",
-            "03/06/2025",
+            "S918BXXS6CXJ1",
+            "10/01/2024",
         ),
         _ => (
             1080,
@@ -807,8 +807,8 @@ pub fn build_qemu_launch_args_with_gpu_mode(
             "SM-A526B",
             "GalaxyA52",
             "Samsung",
-            "A526BXXS9GYC1",
-            "03/01/2025",
+            "A526BXXS8GXE1",
+            "05/01/2024",
         ),
     };
 

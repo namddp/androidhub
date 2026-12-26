@@ -97,19 +97,41 @@ def encode_spn_hex(spn: str) -> str:
     return padded.hex().upper()
 
 
+def encode_msisdn_record_hex(msisdn: str, rec_len: int = 28) -> str:
+    """Encodes an MSISDN into a 3GPP TS 31.102 EF_MSISDN (0x6F40) linear-fixed record."""
+    raw = msisdn.strip()
+    ton_npi = 0x91 if raw.startswith("+") else 0x81
+    digits = "".join(c for c in raw if c.isdigit())[:20]
+    bcd_bytes = bytes.fromhex(swap_bcd_hex(digits))[:10] if digits else b""
+    alpha_len = max(0, rec_len - 14)
+    alpha = bytes([0xFF] * alpha_len)
+    if not bcd_bytes:
+        return (alpha + bytes([0xFF] * 14)).hex().upper()
+    num_len = 1 + len(bcd_bytes)
+    tail = (
+        bytes([num_len, ton_npi])
+        + bcd_bytes
+        + bytes([0xFF] * (10 - len(bcd_bytes)))
+        + bytes([0xFF, 0xFF])
+    )
+    return (alpha + tail).hex().upper()
+
+
 def build_crsm_response(cmd: str, identity: dict) -> str:
     try:
         body = cmd.split("=", 1)[1]
         parts = [p.strip() for p in body.split(",")]
         crsm_cmd = int(parts[0])
         file_id = int(parts[1]) if len(parts) > 1 else 0
+        p1 = int(parts[2]) if len(parts) > 2 else 0
     except Exception:
         return '+CRSM: 144,0,""\r\nOK\r\n'
 
-    iccid = str(identity.get("iccid", "89440106661539518020"))
+    iccid = str(identity.get("iccid", "89811066615395180200"))
     mnc = str(identity.get("mnc", "10"))
     spn = str(identity.get("spn") or identity.get("operator_name") or "NTT DOCOMO")
     imsi = str(identity.get("imsi", "440106784849467"))
+    msisdn = str(identity.get("msisdn", "+819012345678"))
 
     if crsm_cmd == 192:  # GET RESPONSE (USIM FCP TLV format starting with 0x62)
         if file_id == 0x2FE2:
@@ -122,6 +144,8 @@ def build_crsm_response(cmd: str, identity: dict) -> str:
             return '+CRSM: 144,0,"62178202412183026F078A01058B036F060180020009880138"\r\nOK\r\n'
         if file_id == 0x6F38:
             return '+CRSM: 144,0,"62178202412183026F388A01058B036F060180020004880120"\r\nOK\r\n'
+        if file_id == 0x6F40:  # EF_MSISDN linear-fixed (1 record x 28 bytes = 0x001C)
+            return '+CRSM: 144,0,"621982054221001C0183026F408A01058B036F06018002001C8800"\r\nOK\r\n'
         # Return 6A82 (File not found) for optional/unsupported EFs instead of fake GSM headers
         return '+CRSM: 106,130,""\r\nOK\r\n'
 
@@ -143,6 +167,8 @@ def build_crsm_response(cmd: str, identity: dict) -> str:
         return '+CRSM: 144,0,"FFFFFFFF"\r\nOK\r\n'
 
     if crsm_cmd == 178:  # READ RECORD
+        if file_id == 0x6F40 and p1 in (0, 1):
+            return f'+CRSM: 144,0,"{encode_msisdn_record_hex(msisdn, 28)}"\r\nOK\r\n'
         return '+CRSM: 144,0,"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"\r\nOK\r\n'
 
     return '+CRSM: 144,0,""\r\nOK\r\n'
@@ -162,7 +188,8 @@ def process_at_command(raw_line: str, identity: dict, signal: DynamicSignal, sta
     imei = str(identity.get("imei", "352797218928345"))
     imsi = str(identity.get("imsi", f"{numeric}6784849467"))
     iccid = str(identity.get("iccid", f"89{numeric}6661539518020"))
-    baseband = str(identity.get("baseband", "MPSS.DE.5.0-00137-PINEAPPLE"))
+    baseband = str(identity.get("baseband", "A526BXXS8GXE1"))
+    soc_model = str(identity.get("soc_model", "SM7225"))
     lac = str(identity.get("lac", "0754"))
     cid = str(identity.get("cell_id", "0A5C3618"))
 
@@ -196,7 +223,7 @@ def process_at_command(raw_line: str, identity: dict, signal: DynamicSignal, sta
     if up in ("AT+CGMI", "AT+GMI"):
         return "Qualcomm Incorporated\r\nOK\r\n"
     if up in ("AT+CGMM", "AT+GMM"):
-        return "SM8635\r\nOK\r\n"
+        return f"{soc_model}\r\nOK\r\n"
     if up == "AT+CSQ":
         return f"{signal.format_cuttlefish_csq()}\r\nOK\r\n"
     if up == "AT+CREG?":

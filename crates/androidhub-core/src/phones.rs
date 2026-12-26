@@ -249,9 +249,80 @@ pub struct UptimeProfile {
     pub boot_count: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatteryProfile {
+    pub cycle_count: u32,
+    pub design_uah: u32,
+    pub full_uah: u32,
+}
+
 pub fn random_uptime_days() -> i64 {
     let mut rng = rand::rng();
     rng.random_range(10..=30)
+}
+
+pub fn random_battery_cycle_count() -> u32 {
+    let mut rng = rand::rng();
+    rng.random_range(100..=300)
+}
+
+pub fn preset_battery_design_uah(preset: &str) -> u32 {
+    match preset {
+        "poco-f6" | "lab-d" | "galaxy-s23-ultra" | "s23-ultra" => 5_000_000,
+        _ => 4_500_000,
+    }
+}
+
+fn aged_battery_full_uah(design_uah: u32, cycle_count: u32) -> u32 {
+    // Realistic Li-ion wear: ~98.5% design capacity at 100 cycles down to ~94.0% at 300+ cycles
+    let clamped = cycle_count.clamp(100, 400);
+    let loss_permille = 15 + ((clamped - 100) * 45) / 200;
+    let health_permille = 1000u64.saturating_sub(loss_permille as u64).clamp(880, 990);
+    ((design_uah as u64 * health_permille) / 1000) as u32
+}
+
+/// Resolves a persistent random battery cycle count (100..=300) and authentic design/aged capacity
+/// stored in `phones/<id>/device.json`, matching real retail hardware for Android `IHealth` HAL.
+pub fn resolve_phone_battery_profile(data_root: &Path, phone: &PhoneProfile) -> BatteryProfile {
+    let design_uah = preset_battery_design_uah(&phone.preset);
+    let dir = data_root.join("phones").join(&phone.id);
+    let dev_path = dir.join("device.json");
+
+    let mut obj = std::fs::read_to_string(&dev_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Map<String, Value>>(&s).ok())
+        .unwrap_or_default();
+
+    let stored_cycle = obj
+        .get("battery_cycle_count")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32)
+        .filter(|&c| (100..=500).contains(&c));
+
+    let cycle_count = match stored_cycle {
+        Some(c) => c,
+        None => {
+            let c = random_battery_cycle_count();
+            let full = aged_battery_full_uah(design_uah, c);
+            obj.insert("battery_cycle_count".into(), json!(c));
+            obj.insert("battery_design_uah".into(), json!(design_uah));
+            obj.insert("battery_full_uah".into(), json!(full));
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let _ = std::fs::write(
+                    &dev_path,
+                    serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or_default(),
+                );
+            }
+            c
+        }
+    };
+
+    let full_uah = aged_battery_full_uah(design_uah, cycle_count);
+    BatteryProfile {
+        cycle_count,
+        design_uah,
+        full_uah,
+    }
 }
 
 /// Computes a realistic, persistent uptime profile stored in `phones/<id>/device.json`.
@@ -639,12 +710,15 @@ pub fn generate_phone_identity(conn: &Connection, data_root: &Path, phone: &Phon
         .map(|_| (b'0' + rng.random_range(0..10u8)) as char)
         .collect();
     let imsi = format!("{mcc}{mnc}{imsi_tail}");
-    let iccid_tail_len = 20usize.saturating_sub(2 + mcc.len() + mnc.len());
+    let cc = prefix.trim_start_matches('+');
+    let iccid_prefix = format!("89{cc}{mnc}");
+    let iccid_tail_len = 20usize.saturating_sub(iccid_prefix.len());
     let iccid_tail: String = (0..iccid_tail_len)
         .map(|_| (b'0' + rng.random_range(0..10u8)) as char)
         .collect();
-    let iccid = format!("89{mcc}{mnc}{iccid_tail}");
+    let iccid = format!("{iccid_prefix}{iccid_tail}");
     let msisdn = format!("{prefix}{:09}", rng.random_range(100_000_000u64..999_999_999u64));
+    let (baseband, soc_model) = phone_runtime::preset_modem_meta(&phone.preset);
 
     let dir = data_root.join("phones").join(&phone.id);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -656,6 +730,9 @@ pub fn generate_phone_identity(conn: &Connection, data_root: &Path, phone: &Phon
         .saturating_sub(target_days * 86400 + extra_hms);
     let awake_ratio_pct: u64 = rng.random_range(52..=72);
     let boot_count: u32 = rng.random_range(9..=36);
+    let battery_cycle_count: u32 = random_battery_cycle_count();
+    let battery_design_uah = preset_battery_design_uah(&phone.preset);
+    let battery_full_uah = aged_battery_full_uah(battery_design_uah, battery_cycle_count);
 
     let device_json = json!({
         "version": 2,
@@ -671,6 +748,9 @@ pub fn generate_phone_identity(conn: &Connection, data_root: &Path, phone: &Phon
         "virtual_boot_epoch": virtual_boot_epoch,
         "awake_ratio_pct": awake_ratio_pct,
         "boot_count": boot_count,
+        "battery_cycle_count": battery_cycle_count,
+        "battery_design_uah": battery_design_uah,
+        "battery_full_uah": battery_full_uah,
     });
     let modem_json = json!({
         "imei": imei,
@@ -681,6 +761,8 @@ pub fn generate_phone_identity(conn: &Connection, data_root: &Path, phone: &Phon
         "operator_name": phone.carrier,
         "spn": phone.carrier,
         "msisdn": msisdn,
+        "baseband": baseband,
+        "soc_model": soc_model,
         "serial": serial,
         "mac": mac,
         "wifi_mac": wifi_mac,
@@ -708,6 +790,60 @@ pub fn ensure_phone_sim_json(conn: &Connection, data_root: &Path, phone: &mut Ph
         if let Ok(v) = generate_phone_identity(conn, data_root, phone) {
             phone.sim_json = serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".into());
         }
+        return;
+    }
+
+    // Backfill baseband, soc_model, and authentic ITU country-code ICCID prefix on existing phones
+    let dir = data_root.join("phones").join(&phone.id);
+    let modem_path = dir.join("modem.json");
+    let mut obj = std::fs::read_to_string(&modem_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Map<String, Value>>(&s).ok())
+        .or_else(|| serde_json::from_str::<serde_json::Map<String, Value>>(trimmed).ok())
+        .unwrap_or_default();
+
+    let (baseband, soc_model) = phone_runtime::preset_modem_meta(&phone.preset);
+    let (def_mcc, def_mnc, dial_prefix) = country_sim_meta(&phone.country);
+    let cc = dial_prefix.trim_start_matches('+');
+    let mut changed = false;
+
+    if obj.get("baseband").and_then(|v| v.as_str()) != Some(baseband) {
+        obj.insert("baseband".into(), json!(baseband));
+        changed = true;
+    }
+    if obj.get("soc_model").and_then(|v| v.as_str()) != Some(soc_model) {
+        obj.insert("soc_model".into(), json!(soc_model));
+        changed = true;
+    }
+    let mnc = obj
+        .get("mnc")
+        .and_then(|v| v.as_str())
+        .unwrap_or(def_mnc)
+        .to_string();
+    let expected_prefix = format!("89{cc}{mnc}");
+    let legacy_mcc_prefix = format!("89{def_mcc}{mnc}");
+    if let Some(cur_iccid) = obj.get("iccid").and_then(|v| v.as_str()).map(|s| s.to_string()) {
+        if cur_iccid.starts_with(&legacy_mcc_prefix) && !cur_iccid.starts_with(&expected_prefix) {
+            let tail = &cur_iccid[legacy_mcc_prefix.len()..];
+            let mut fixed = format!("{expected_prefix}{tail}");
+            while fixed.len() < 20 {
+                fixed.push('0');
+            }
+            fixed.truncate(20);
+            obj.insert("iccid".into(), json!(fixed));
+            changed = true;
+        }
+    }
+    if changed || !modem_path.exists() {
+        let updated = serde_json::to_string_pretty(&Value::Object(obj)).unwrap_or_default();
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let _ = std::fs::write(&modem_path, &updated);
+        }
+        let _ = conn.execute(
+            "UPDATE phones SET sim_json = ?1 WHERE id = ?2",
+            params![updated, phone.id],
+        );
+        phone.sim_json = updated;
     }
 }
 
@@ -1332,5 +1468,52 @@ mod tests {
 
         let poco_ouis = vendor_ouis_for_preset("poco-f6");
         assert!(poco_ouis.contains(&"7c:1d:d9") && poco_ouis.contains(&"64:cc:2e"));
+    }
+
+    #[test]
+    fn persistent_battery_profile_randomizes_cycle_count_100_to_300_and_persists() {
+        let tmp = std::env::temp_dir().join(format!("ah_batt_test_{}", Uuid::new_v4().simple()));
+        let phone = PhoneProfile {
+            id: "test-phone-batt".into(),
+            name: "A52".into(),
+            preset: "lab-c".into(),
+            platform: "android14-qemu".into(),
+            runtime: "qemu-redroid".into(),
+            adb_serial: String::new(),
+            country: "JP".into(),
+            locale: "ja-JP".into(),
+            timezone: "Asia/Tokyo".into(),
+            carrier: "NTT DOCOMO".into(),
+            proxy: String::new(),
+            state: "stopped".into(),
+            muted: false,
+            rest_mode: false,
+            folder: String::new(),
+            tags: "[]".into(),
+            notes: String::new(),
+            gps_lat: 35.67,
+            gps_lon: 139.65,
+            sim_json: "{}".into(),
+            proxy_rotation: "[]".into(),
+            arm_mode: "ndk-arm64".into(),
+            uptime_days: 18,
+            created_at: String::new(),
+            updated_at: String::new(),
+            boot_progress: 0,
+            boot_stage: String::new(),
+        };
+
+        let b1 = resolve_phone_battery_profile(&tmp, &phone);
+        assert!(b1.cycle_count >= 100 && b1.cycle_count <= 300);
+        assert_eq!(b1.design_uah, 4_500_000);
+        assert!(b1.full_uah < b1.design_uah && b1.full_uah >= 4_100_000);
+
+        // Must persist across restarts
+        let b2 = resolve_phone_battery_profile(&tmp, &phone);
+        assert_eq!(b1, b2);
+
+        assert_eq!(preset_battery_design_uah("lab-d"), 5_000_000);
+        assert_eq!(preset_battery_design_uah("poco-f6"), 5_000_000);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
