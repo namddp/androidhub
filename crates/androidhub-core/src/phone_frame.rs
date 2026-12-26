@@ -14,6 +14,7 @@
 
 use crate::adb;
 use crate::phone_toolbar::{self, ToolbarAction, TOOLBAR_COLLAPSED_WIDTH, TOOLBAR_WIDTH};
+use crate::touch_overlay::TouchOverlayHandle;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
@@ -502,10 +503,12 @@ mod win_frame {
         serial: String,
         toolbar_w: Arc<AtomicI32>,
         tx: mpsc::Sender<String>,
+        overlay: TouchOverlayHandle,
     }
 
     struct SlaveDragTarget {
         tx: mpsc::Sender<String>,
+        overlay: Option<TouchOverlayHandle>,
         ox: i32,
         oy: i32,
         seed: u32,
@@ -515,6 +518,7 @@ mod win_frame {
         frame_hwnd: isize,
         toolbar_w: Arc<AtomicI32>,
         tx: mpsc::Sender<String>,
+        overlay: TouchOverlayHandle,
         slaves: Vec<SlaveDragTarget>,
         humanize_slaves: bool,
         pinch_mode: bool,
@@ -723,6 +727,7 @@ mod win_frame {
                             let _ = drag
                                 .tx
                                 .send(format!("M 0 {nx} {ny} {press} {maj} {minv}"));
+                            drag.overlay.on_move(nx, ny, drag.pinch_mode);
                             if drag.pinch_mode {
                                 let mx = (4095 - nx).clamp(0, 4095);
                                 let my = (4095 - ny).clamp(0, 4095);
@@ -743,6 +748,9 @@ mod win_frame {
                                 let sm = (rand_i32(&mut sl.seed, 30, 39) - speed_drop / 3).clamp(20, 48);
                                 let sn = (sm - rand_i32(&mut sl.seed, 5, 9)).clamp(14, sm);
                                 let _ = sl.tx.send(format!("M 0 {sx} {sy} {sp} {sm} {sn}"));
+                                if let Some(ref ov) = sl.overlay {
+                                    ov.on_move(sx, sy, drag.pinch_mode);
+                                }
                                 if drag.pinch_mode {
                                     let smx = (4095 - sx).clamp(0, 4095);
                                     let smy = (4095 - sy).clamp(0, 4095);
@@ -838,6 +846,12 @@ mod win_frame {
                             let _ = sl.tx.send("U 1 0".to_string());
                         }
                     }
+                    drag.overlay.on_up(drag.last_x, drag.last_y);
+                    for sl in drag.slaves.iter() {
+                        if let Some(ref ov) = sl.overlay {
+                            ov.on_up((drag.last_x + sl.ox).clamp(0, 4095), (drag.last_y + sl.oy).clamp(0, 4095));
+                        }
+                    }
                     let _ = PostMessageW(Some(fhwnd), WM_APP_TOUCH_STATE, WPARAM(0), LPARAM(0));
                     return LRESULT(1);
                 }
@@ -873,6 +887,7 @@ mod win_frame {
                         let _ = entry
                             .tx
                             .send(format!("D 0 {nx} {ny} {press} {maj} {minv}"));
+                        entry.overlay.on_down(nx, ny, ctrl_down);
                         if ctrl_down {
                             let mx = (4095 - nx).clamp(0, 4095);
                             let my = (4095 - ny).clamp(0, 4095);
@@ -884,7 +899,7 @@ mod win_frame {
                         let seed = next_rand(&mut reg.rng);
                         let (humanize_slaves, raw_slaves) = resolve_live_sync_slaves(&entry.serial);
                         let mut slaves = Vec::with_capacity(raw_slaves.len());
-                        for (_, stx) in raw_slaves {
+                        for (s_ser, stx) in raw_slaves {
                             let mut s_seed = next_rand(&mut reg.rng);
                             let (ox, oy) = if humanize_slaves {
                                 (rand_i32(&mut s_seed, -10, 10), rand_i32(&mut s_seed, -10, 10))
@@ -902,8 +917,17 @@ mod win_frame {
                                 let smy = (4095 - sy).clamp(0, 4095);
                                 let _ = stx.send(format!("D 1 {smx} {smy} {} {} {}", sp - 4, sm - 2, sn));
                             }
+                            let slave_ov = reg
+                                .frames
+                                .iter()
+                                .find(|f| f.serial == s_ser)
+                                .map(|f| f.overlay.clone());
+                            if let Some(ref ov) = slave_ov {
+                                ov.on_down(sx, sy, ctrl_down);
+                            }
                             slaves.push(SlaveDragTarget {
                                 tx: stx,
+                                overlay: slave_ov,
                                 ox,
                                 oy,
                                 seed: s_seed,
@@ -913,6 +937,7 @@ mod win_frame {
                             frame_hwnd: entry.frame_hwnd,
                             toolbar_w: entry.toolbar_w.clone(),
                             tx: entry.tx.clone(),
+                            overlay: entry.overlay.clone(),
                             slaves,
                             humanize_slaves,
                             pinch_mode: ctrl_down,
@@ -967,8 +992,9 @@ mod win_frame {
                                 let sign = if delta < 0 { -1 } else { 1 };
                                 let dy = sign * (base_dist + jitter);
                                 let _ = entry.tx.send(format!("W {cx} {cy} {dy} {dur}"));
+                                entry.overlay.on_wheel_flick(cx, cy, dy, dur);
                                 let (humanize, slaves) = resolve_live_sync_slaves(&entry.serial);
-                                for (_, stx) in slaves {
+                                for (s_ser, stx) in slaves {
                                     let (scx, scy, sdy, sdur) = if humanize {
                                         (
                                             (cx + rand_i32(&mut reg.rng, -45, 45)).clamp(750, 3350),
@@ -980,6 +1006,9 @@ mod win_frame {
                                         (cx, cy, dy, dur)
                                     };
                                     let _ = stx.send(format!("W {scx} {scy} {sdy} {sdur}"));
+                                    if let Some(sf) = reg.frames.iter().find(|f| f.serial == s_ser) {
+                                        sf.overlay.on_wheel_flick(scx, scy, sdy, sdur);
+                                    }
                                 }
                             }
                         }
@@ -2389,6 +2418,12 @@ mod win_frame {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetTimer(Some(hwnd), 1, 150, None);
 
+            let overlay_handle = TouchOverlayHandle::new();
+            let mut overlay_win = crate::touch_overlay::win_overlay::TouchOverlayWindow::create(
+                hwnd,
+                overlay_handle.clone(),
+            );
+
             let mut msg = MSG::default();
             let mut attached = false;
             let mut last_alive_check = Instant::now();
@@ -2397,6 +2432,7 @@ mod win_frame {
             loop {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                        overlay_win.destroy();
                         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                         let _ = Box::from_raw(state_ptr);
                         return;
@@ -2496,6 +2532,7 @@ mod win_frame {
                                         serial: ser_str,
                                         toolbar_w: toolbar_w_shared.clone(),
                                         tx,
+                                        overlay: overlay_handle.clone(),
                                     });
                                 }
                             }
@@ -2519,7 +2556,13 @@ mod win_frame {
                     }
                 }
 
-                std::thread::sleep(Duration::from_millis(25));
+                let mut animating = false;
+                if attached {
+                    let st = &*state_ptr;
+                    animating = overlay_win.tick_and_render(hwnd, st.sidebar_w());
+                }
+
+                std::thread::sleep(Duration::from_millis(if animating { 14 } else { 25 }));
             }
         });
 

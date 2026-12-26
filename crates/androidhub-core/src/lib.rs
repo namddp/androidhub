@@ -13,6 +13,7 @@ pub mod phones;
 pub mod profiles;
 pub mod proxies;
 pub mod qemu_runner;
+pub mod touch_overlay;
 pub mod window_sync;
 
 use std::collections::HashMap;
