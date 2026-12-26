@@ -813,7 +813,7 @@ async fn start_phone_api(
                 let pid_c = p.id.clone();
                 let rt = p.runtime.clone();
                 let ser = p.adb_serial.clone();
-                let title = format!("{} [{}]", p.name, p.preset);
+                let title = format!("{} ✓", p.name);
                 let _ = tokio::task::spawn_blocking(move || {
                     if let Ok(serial) = adb::resolve_online_serial(&rt, &ser) {
                         let _ = phone_runtime::launch_scrcpy_for_phone(&rv, &pid_c, &serial, &title);

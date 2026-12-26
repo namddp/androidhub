@@ -368,6 +368,12 @@ mod tests {
         assert!(args.iter().any(|a| a == "sdl,gl=on,window-close=off"));
         assert!(args.iter().any(|a| a.contains("vendor=SAMSUNG,product=KLUG8UHDB-B0E1")));
         assert!(args.iter().any(|a| a.contains("androidhub.boot_offset_sec=1555200")));
+        assert!(args.iter().any(|a| a == "iothread,id=io0"));
+        assert!(args.iter().any(|a| a == "virtio-scsi-pci,id=scsi0,iothread=io0"));
+        assert!(args.iter().any(|a| a.contains("cache=writeback,aio=threads")));
+        assert!(args.iter().any(|a| a == "-monitor") && args.iter().any(|a| a == "-parallel"));
+        let vcpus = qemu_runner::recommended_vm_vcpus();
+        assert!(vcpus == 4 || vcpus == 6);
 
         let fallback = qemu_runner::build_qemu_launch_args_with_gpu_mode(
             &tmp,

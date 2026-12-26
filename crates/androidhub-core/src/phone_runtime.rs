@@ -218,8 +218,8 @@ pub fn build_scrcpy_args(serial: &str, title: &str, no_audio: bool) -> Vec<Strin
         "--video-bit-rate=4M".to_string(),
         "--window-title".to_string(),
         title.to_string(),
-        "--window-width".to_string(),
-        "380".to_string(),
+        "--window-height".to_string(),
+        "650".to_string(),
         "--stay-awake".to_string(),
     ];
     if no_audio {
@@ -230,6 +230,399 @@ pub fn build_scrcpy_args(serial: &str, title: &str, no_audio: bool) -> Vec<Strin
     }
     args
 }
+
+/// Applies QTV Hub-style sleek dark title bar (`#202020`) to a spawned `scrcpy` window,
+/// optionally positioning it directly over the boot loading splash before dismissing the splash.
+#[cfg(windows)]
+fn style_phone_window_dark_async(
+    pid: u32,
+    anchor_pos: Option<(i32, i32)>,
+    close_splash: Option<Arc<AtomicBool>>,
+) {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SetWindowPos, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    };
+
+    struct FindCtx {
+        target_pid: u32,
+        hwnd: Option<HWND>,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut FindCtx);
+        let mut wpid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut wpid));
+        if wpid == ctx.target_pid && IsWindowVisible(hwnd).as_bool() {
+            ctx.hwnd = Some(hwnd);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    std::thread::spawn(move || {
+        for _ in 0..80 {
+            let mut ctx = FindCtx {
+                target_pid: pid,
+                hwnd: None,
+            };
+            unsafe {
+                let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut FindCtx as isize));
+            }
+            if let Some(hwnd) = ctx.hwnd {
+                unsafe {
+                    let dark: i32 = 1;
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWINDOWATTRIBUTE(20), // DWMWA_USE_IMMERSIVE_DARK_MODE
+                        &dark as *const i32 as *const _,
+                        std::mem::size_of::<i32>() as u32,
+                    );
+                    let caption_bg: u32 = 0x00202020; // #202020 matching QTV Hub phone-frame
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWINDOWATTRIBUTE(35), // DWMWA_CAPTION_COLOR
+                        &caption_bg as *const u32 as *const _,
+                        std::mem::size_of::<u32>() as u32,
+                    );
+                    let caption_fg: u32 = 0x00E4E4E7;
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWINDOWATTRIBUTE(36), // DWMWA_TEXT_COLOR
+                        &caption_fg as *const u32 as *const _,
+                        std::mem::size_of::<u32>() as u32,
+                    );
+                    if let Some((x, y)) = anchor_pos {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            x,
+                            y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                        );
+                    } else {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                        );
+                    }
+                }
+                if let Some(flag) = close_splash {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if let Some(flag) = close_splash {
+            flag.store(true, Ordering::SeqCst);
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn style_phone_window_dark_async(
+    _pid: u32,
+    _anchor_pos: Option<(i32, i32)>,
+    close_splash: Option<Arc<AtomicBool>>,
+) {
+    if let Some(flag) = close_splash {
+        flag.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Opens an instant dark phone frame while a virtual phone boots (matching QTV Hub's
+/// `phone-frame.exe --loading` UX) and closes automatically once `scrcpy` takes over.
+#[cfg(windows)]
+fn spawn_boot_loading_splash(
+    phone_name: String,
+    close_flag: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    anchor_out: Arc<Mutex<Option<(i32, i32)>>>,
+) {
+    use std::sync::OnceLock;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
+        InvalidateRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_WORDBREAK,
+        FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, HGDIOBJ,
+        PAINTSTRUCT, TRANSPARENT,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
+        GetWindowRect, LoadCursorW, PeekMessageW, PostQuitMessage, RegisterClassW,
+        SetWindowLongPtrW, SetTimer, ShowWindow, SystemParametersInfoW, TranslateMessage,
+        GWLP_USERDATA, IDC_ARROW, MSG, PM_REMOVE, SPI_GETWORKAREA,
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+        WM_MOVE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED,
+        WS_SYSMENU, WS_VISIBLE,
+    };
+
+    struct SplashState {
+        name: String,
+        started: std::time::Instant,
+        anchor_out: Arc<Mutex<Option<(i32, i32)>>>,
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SplashState;
+        match msg {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_TIMER => {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
+            WM_MOVE => {
+                if !ptr.is_null() {
+                    let st = &*ptr;
+                    let mut rc = RECT::default();
+                    if GetWindowRect(hwnd, &mut rc).is_ok() {
+                        if let Ok(mut guard) = st.anchor_out.lock() {
+                            *guard = Some((rc.left, rc.top));
+                        }
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let bg = CreateSolidBrush(COLORREF(0x00161311)); // deep dark #111316
+                let _ = FillRect(hdc, &ps.rcPaint, bg);
+                let _ = DeleteObject(HGDIOBJ(bg.0));
+                let _ = SetBkMode(hdc, TRANSPARENT);
+
+                let (name, elapsed) = if !ptr.is_null() {
+                    let st = &*ptr;
+                    (st.name.as_str(), st.started.elapsed().as_secs())
+                } else {
+                    ("AndroidHub", 0)
+                };
+                let dots = match elapsed % 4 {
+                    0 => "",
+                    1 => ".",
+                    2 => "..",
+                    _ => "...",
+                };
+
+                let font_name = to_wide("Segoe UI");
+                let hfont_title = CreateFontW(
+                    -22,
+                    0,
+                    0,
+                    0,
+                    600,
+                    0,
+                    0,
+                    0,
+                    FONT_CHARSET(1),
+                    FONT_OUTPUT_PRECISION(0),
+                    FONT_CLIP_PRECISION(0),
+                    FONT_QUALITY(5),
+                    0,
+                    PCWSTR(font_name.as_ptr()),
+                );
+                let hfont_sub = CreateFontW(
+                    -15,
+                    0,
+                    0,
+                    0,
+                    400,
+                    0,
+                    0,
+                    0,
+                    FONT_CHARSET(1),
+                    FONT_OUTPUT_PRECISION(0),
+                    FONT_CLIP_PRECISION(0),
+                    FONT_QUALITY(5),
+                    0,
+                    PCWSTR(font_name.as_ptr()),
+                );
+
+                let old = SelectObject(hdc, HGDIOBJ(hfont_title.0));
+                SetTextColor(hdc, COLORREF(0x00F4F4F5));
+                let mut r_title = RECT {
+                    left: 20,
+                    top: 255,
+                    right: 300,
+                    bottom: 305,
+                };
+                let mut title_u16: Vec<u16> = name.encode_utf16().collect();
+                DrawTextW(hdc, &mut title_u16, &mut r_title, DT_CENTER | DT_WORDBREAK);
+
+                SelectObject(hdc, HGDIOBJ(hfont_sub.0));
+                SetTextColor(hdc, COLORREF(0x00A1A1AA));
+                let mut r_sub = RECT {
+                    left: 20,
+                    top: 305,
+                    right: 300,
+                    bottom: 380,
+                };
+                let sub = format!("Đang khởi động máy ảo{dots}\n{elapsed}s");
+                let mut sub_u16: Vec<u16> = sub.encode_utf16().collect();
+                DrawTextW(hdc, &mut sub_u16, &mut r_sub, DT_CENTER | DT_WORDBREAK);
+
+                SelectObject(hdc, old);
+                let _ = DeleteObject(HGDIOBJ(hfont_title.0));
+                let _ = DeleteObject(HGDIOBJ(hfont_sub.0));
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    static REG: OnceLock<()> = OnceLock::new();
+
+    std::thread::spawn(move || unsafe {
+        let Ok(hmod) = GetModuleHandleW(None) else {
+            return;
+        };
+        let hinst: HINSTANCE = hmod.into();
+        let class_w = to_wide("AndroidHubBootSplash");
+        REG.get_or_init(|| {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinst,
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: PCWSTR(class_w.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+        });
+
+        let w = 326i32;
+        let h = 688i32;
+        let mut work = RECT::default();
+        let (x, y) = if SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut work as *mut RECT as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+        {
+            (
+                work.right - w - 48,
+                work.top + ((work.bottom - work.top - h).max(20)) / 2,
+            )
+        } else {
+            (120, 80)
+        };
+
+        let title_w = to_wide(&format!("{phone_name} • Đang khởi động..."));
+        let Ok(hwnd) = CreateWindowExW(
+            Default::default(),
+            PCWSTR(class_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
+            x,
+            y,
+            w,
+            h,
+            None,
+            None,
+            Some(hinst),
+            None,
+        ) else {
+            return;
+        };
+
+        let state = Box::new(SplashState {
+            name: phone_name,
+            started: std::time::Instant::now(),
+            anchor_out: anchor_out.clone(),
+        });
+        let state_ptr = Box::into_raw(state);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+        if let Ok(mut guard) = anchor_out.lock() {
+            *guard = Some((x, y));
+        }
+
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(20),
+            &dark as *const i32 as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let caption_bg: u32 = 0x00202020;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(35),
+            &caption_bg as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let caption_fg: u32 = 0x00E4E4E7;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(36),
+            &caption_fg as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetTimer(Some(hwnd), 1, 500, None);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        let mut msg = MSG::default();
+        loop {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_QUIT {
+                    let _ = Box::from_raw(state_ptr);
+                    return;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if close_flag.load(Ordering::SeqCst)
+                || cancel.load(Ordering::SeqCst)
+                || std::time::Instant::now() >= deadline
+            {
+                let _ = DestroyWindow(hwnd);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn spawn_boot_loading_splash(
+    _phone_name: String,
+    _close_flag: Arc<AtomicBool>,
+    _cancel: Arc<AtomicBool>,
+    _anchor_out: Arc<Mutex<Option<(i32, i32)>>>,
+) {}
 
 fn spawn_scrcpy_once(scrcpy: &Path, args: &[String]) -> Result<(u32, Option<String>), String> {
     use std::fs::File;
@@ -333,11 +726,24 @@ pub fn launch_scrcpy_for_phone_opts(
     title: &str,
     no_audio: bool,
 ) -> Result<u32, String> {
+    launch_scrcpy_for_phone_styled(running_viewers, phone_id, serial, title, no_audio, None, None)
+}
+
+fn launch_scrcpy_for_phone_styled(
+    running_viewers: &Arc<Mutex<HashMap<String, u32>>>,
+    phone_id: &str,
+    serial: &str,
+    title: &str,
+    no_audio: bool,
+    anchor_pos: Option<(i32, i32)>,
+    close_splash: Option<Arc<AtomicBool>>,
+) -> Result<u32, String> {
     if let Some(old_pid) = running_viewers.lock().unwrap().remove(phone_id) {
         adb::kill_pid(old_pid);
     }
     let pid = launch_scrcpy_window_opts(serial, title, no_audio)?;
     running_viewers.lock().unwrap().insert(phone_id.to_string(), pid);
+    style_phone_window_dark_async(pid, anchor_pos, close_splash);
     Ok(pid)
 }
 
@@ -608,21 +1014,111 @@ pub fn sync_avd_modem_operator(data_root: &Path, phone: &phones::PhoneProfile) {
     let _ = prepare_avd_icc_profile(data_root, sdk.as_deref(), phone);
 }
 
+/// Deterministic 64-bit FNV-1a hex signature of a phone's early-boot identity & patches.
+/// When `/vendor/etc/init/ah_early_boot.rc` has already applied this exact signature at `post-fs-data`
+/// (before `zygote` ever started), `spawn_boot_provisioner` skips `adb root`, `resetprop` push,
+/// and `ctl.restart zygote`, cutting ~18-22s off every boot.
+pub fn compute_identity_signature(data_root: &Path, phone: &phones::PhoneProfile) -> String {
+    let p = get_preset_props(&phone.preset);
+    let sim: Value = serde_json::from_str(&phone.sim_json).unwrap_or(Value::Null);
+    let (def_mcc, def_mnc, _) = phones::country_sim_meta(&phone.country);
+    let sim_op = sim.get("operator_name").and_then(|v| v.as_str()).unwrap_or(&phone.carrier);
+    let mcc = sim.get("mcc").and_then(|v| v.as_str()).unwrap_or(def_mcc);
+    let mnc = sim.get("mnc").and_then(|v| v.as_str()).unwrap_or(def_mnc);
+    let dev_serial = sim.get("serial").and_then(|v| v.as_str()).unwrap_or("AH7788991122");
+    let up = phones::resolve_phone_uptime_profile(data_root, phone);
+
+    let payload = format!(
+        "ah-early-v5|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|berberis-0.2.3",
+        phone.preset,
+        p.model,
+        p.fingerprint,
+        dev_serial,
+        phone.locale,
+        phone.timezone,
+        sim_op,
+        mcc,
+        mnc,
+        phone.arm_mode,
+        up.boot_epoch_sec,
+        GRALLOC_GBM_PATCHED_MD5,
+    );
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in payload.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Generates `/vendor/etc/init/ah_early_boot.rc` so `qemu-redroid` applies device identity,
+/// Berberis/gralloc props, `/dev/dma_heap/system` permissions, and input nodes at `post-fs-data`
+/// (before `zygote` starts) — avoiding a second full `zygote` restart on every subsequent boot.
+pub fn build_early_boot_rc() -> &'static str {
+    r#"on post-fs-data
+    exec - root root -- /system/bin/sh /vendor/bin/ah_early_boot.sh
+    setprop service.adb.root 1
+
+on property:init.svc.console=running
+    stop console
+
+on property:init.svc.vendor.bluetooth-1-1=running
+    stop vendor.bluetooth-1-1
+
+on property:init.svc.vendor.bluetooth-1-1=restarting
+    stop vendor.bluetooth-1-1
+
+service ah_post_boot /system/bin/sh /vendor/bin/ah_post_boot_root.sh
+    user root
+    group root system inet net_admin net_raw wifi
+    disabled
+    oneshot
+
+on property:sys.boot_completed=1
+    start ah_post_boot
+"#
+}
+
 fn apply_identity_with_resetprop(
     data_root: &Path,
     serial: &str,
     phone: &phones::PhoneProfile,
+    force_reapply: bool,
 ) -> Result<bool, String> {
     let adb_bin = adb::find_adb()?;
-    let mut root_cmd = adb::hidden_command(&adb_bin);
-    root_cmd.args(["-s", serial, "root"]);
-    let _ = adb::run_command_with_timeout(&mut root_cmd, 10);
-    std::thread::sleep(std::time::Duration::from_millis(1200));
-    if serial.contains(':') {
-        let mut reconn = adb::hidden_command(&adb_bin);
-        reconn.args(["connect", serial]);
-        let _ = adb::run_command_with_timeout(&mut reconn, 5);
-        std::thread::sleep(std::time::Duration::from_millis(600));
+    let is_redroid = phone.runtime == "qemu-redroid";
+    let p = get_preset_props(&phone.preset);
+    let id_sig = compute_identity_signature(data_root, phone);
+
+    // Fast path for qemu-redroid: if ah_early_boot.rc already applied the exact identity & patches
+    // before zygote started on this boot, skip adb root, resetprop push, and ctl.restart zygote!
+    if is_redroid && !force_reapply {
+        let fast_check = format!(
+            "[ \"$(getprop ro.ah.identity_sig 2>/dev/null)\" = '{id_sig}' ] \
+             && [ \"$(getprop ro.product.model 2>/dev/null)\" = '{}' ] \
+             && [ -f /vendor/etc/init/ah_early_boot.rc ] \
+             && [ -x /vendor/bin/ah_post_boot_root.sh ] \
+             && echo FAST_OK",
+            p.model
+        );
+        if let Ok(out) = adb::adb_shell_timeout(serial, &[&fast_check], 6) {
+            if out.trim() == "FAST_OK" {
+                return Ok(false);
+            }
+        }
+    }
+
+    if !adb::adb_is_root(serial) {
+        let mut root_cmd = adb::hidden_command(&adb_bin);
+        root_cmd.args(["-s", serial, "root"]);
+        let _ = adb::run_command_with_timeout(&mut root_cmd, 10);
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        if serial.contains(':') {
+            let mut reconn = adb::hidden_command(&adb_bin);
+            reconn.args(["connect", serial]);
+            let _ = adb::run_command_with_timeout(&mut reconn, 5);
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
     }
 
     if !adb::adb_is_root(serial) {
@@ -640,27 +1136,57 @@ fn apply_identity_with_resetprop(
         return Err("Không tìm thấy binary resetprop tại L:\\AndroidHubData\\bin\\resetprop".into());
     };
 
-    let mut push_rp = adb::hidden_command(&adb_bin);
-    push_rp.args([
-        "-s",
+    // Magisk's resetprop is a multi-call binary that dispatches by argv[0] basename ("resetprop").
+    let rp_remote = if is_redroid {
+        "/vendor/bin/resetprop"
+    } else {
+        "/data/local/tmp/resetprop"
+    };
+    let rp_exists = adb::adb_shell_timeout(
         serial,
-        "push",
-        &resetprop_local.to_string_lossy(),
-        "/data/local/tmp/resetprop",
-    ]);
-    let rp_out = adb::run_command_with_timeout(&mut push_rp, 15)?;
-    if !rp_out.status.success() {
-        return Err(format!(
-            "Không đẩy được resetprop vào máy: {}",
-            String::from_utf8_lossy(&rp_out.stderr).trim()
-        ));
+        &[&format!(
+            "[ -x '{rp_remote}' ] && [ \"$(stat -c %s '{rp_remote}' 2>/dev/null || echo 0)\" -gt 10000 ] && echo OK"
+        )],
+        5,
+    )
+    .map(|o| o.trim() == "OK")
+    .unwrap_or(false);
+
+    if !rp_exists {
+        if is_redroid {
+            let _ = adb::adb_shell_timeout(
+                serial,
+                &["mount -o rw,remount /vendor 2>/dev/null || mount -o rw,remount / 2>/dev/null || true; rm -f /vendor/bin/ah_resetprop /vendor/bin/resetprop"],
+                6,
+            );
+        }
+        let mut push_rp = adb::hidden_command(&adb_bin);
+        push_rp.args([
+            "-s",
+            serial,
+            "push",
+            &resetprop_local.to_string_lossy(),
+            rp_remote,
+        ]);
+        let rp_out = adb::run_command_with_timeout(&mut push_rp, 15)?;
+        if !rp_out.status.success() {
+            return Err(format!(
+                "Không đẩy được resetprop vào máy: {}",
+                String::from_utf8_lossy(&rp_out.stderr).trim()
+            ));
+        }
+        let _ = adb::adb_shell_timeout(
+            serial,
+            &[&format!("chmod 755 '{rp_remote}' && chown root:root '{rp_remote}' 2>/dev/null || true")],
+            5,
+        );
     }
 
-    let p = get_preset_props(&phone.preset);
     let mut lines = Vec::new();
     lines.push("#!/system/bin/sh".to_string());
-    lines.push("RP=/data/local/tmp/resetprop".to_string());
-    lines.push("chmod 755 $RP".to_string());
+    lines.push(format!("RP={rp_remote}"));
+    lines.push("[ -x \"$RP\" ] || RP=/data/local/tmp/resetprop".to_string());
+    lines.push("chmod 755 \"$RP\" 2>/dev/null || true".to_string());
 
     let partitions = [
         "",
@@ -695,7 +1221,6 @@ fn apply_identity_with_resetprop(
         lines.push(format!("$RP {fp} '{}'", p.fingerprint));
     }
 
-    let is_redroid = phone.runtime == "qemu-redroid";
     let mut static_kv: Vec<(&str, &str)> = vec![
         ("ro.product.board", p.board),
         ("ro.board.platform", p.platform),
@@ -711,14 +1236,15 @@ fn apply_identity_with_resetprop(
         ("ro.build.tags", "release-keys"),
         ("ro.build.version.incremental", p.incremental),
         ("ro.build.version.security_patch", p.sec_patch),
-        ("ro.debuggable", "0"),
-        ("ro.secure", "1"),
         ("gsm.version.baseband", p.baseband),
         ("gsm.version.ril-impl", "Qualcomm RIL 1.0"),
     ];
     if !is_redroid {
-        // Keep ro.hardware.egl=emulation & gralloc/vulkan=ranchu so RenderThread stays 100% stable on AVD
+        // Keep ro.hardware.egl=emulation & gralloc/vulkan=ranchu so RenderThread stays 100% stable on AVD.
+        // On qemu-redroid, ro.debuggable/ro.secure are applied post-boot so adbd always starts cleanly as root.
         static_kv.extend([
+            ("ro.debuggable", "0"),
+            ("ro.secure", "1"),
             ("ro.hardware", "qcom"),
             ("ro.hardware.egl", "emulation"),
             ("persist.graphics.egl", "emulation"),
@@ -790,7 +1316,9 @@ fn apply_identity_with_resetprop(
         "$RP persist.sys.boot.reason.history 'reboot,ota,{boot_epoch}'"
     ));
     lines.push(format!("$RP ro.runtime.firstboot '{boot_epoch_ms}'"));
-    lines.push(format!("settings put global boot_count '{}'", up.boot_count));
+    if !is_redroid {
+        lines.push(format!("settings put global boot_count '{}'", up.boot_count));
+    }
 
     if !is_redroid {
         let cpu_part = match phone.preset.as_str() {
@@ -836,11 +1364,37 @@ fn apply_identity_with_resetprop(
             "nohup sh -c 'echo $$ > /data/local/tmp/uptime_ticker.pid; u={base_uptime_secs}; idl={base_idle_secs}; while true; do sleep 5; u=$((u+5)); idl=$((idl+17)); c1=$(( (u*37)%100 )); c2=$(( (idl*53)%100 )); printf \"%s.%02d %s.%02d\\n\" \"$u\" \"$c1\" \"$idl\" \"$c2\" > /data/local/tmp/fake_uptime; done' >/dev/null 2>&1 &"
         ));
     } else {
-        // Restore /dev/input/event* nodes wiped by redroid.common.rc early-init so virtio-multitouch works with ah-touch!
+        // Restore /dev/input/event* nodes wiped by redroid.common.rc early-init & grant Codec2 dma_heap access
+        lines.push("chmod 0666 /dev/dma_heap/system 2>/dev/null || true".to_string());
         lines.push("mkdir -p /dev/input".to_string());
         lines.push("for d in /sys/class/input/event*; do n=$(basename \"$d\"); dev=$(cat \"$d/dev\" 2>/dev/null); maj=${dev%:*}; min=${dev#*:}; [ -n \"$maj\" ] && [ ! -e \"/dev/input/$n\" ] && mknod \"/dev/input/$n\" c \"$maj\" \"$min\" && chmod 660 \"/dev/input/$n\"; done".to_string());
+        // Pre-authorize the host PC's ADB public key & disable RSA prompt so adbd never locks out when ro.debuggable=0
+        lines.push("$RP ro.adb.secure '0'".to_string());
+        if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+            let pubkey_path = PathBuf::from(home).join(".android").join("adbkey.pub");
+            if let Ok(pubkey) = std::fs::read_to_string(&pubkey_path) {
+                let trimmed = pubkey.trim();
+                if !trimmed.is_empty() && !trimmed.contains('\'') {
+                    lines.push("mkdir -p /data/misc/adb && chmod 2750 /data/misc/adb && chown system:shell /data/misc/adb 2>/dev/null || true".to_string());
+                    lines.push(format!(
+                        "grep -qF '{trimmed}' /data/misc/adb/adb_keys 2>/dev/null || printf '%s\\n' '{trimmed}' >> /data/misc/adb/adb_keys"
+                    ));
+                    lines.push("chmod 0640 /data/misc/adb/adb_keys && chown system:shell /data/misc/adb/adb_keys 2>/dev/null || true".to_string());
+                }
+            }
+        }
+        lines.push(format!("$RP ro.product.marketname '{}'", p.display_name));
+        lines.push(format!("$RP ro.product.system.marketname '{}'", p.display_name));
+        lines.push(format!("$RP ro.product.vendor.marketname '{}'", p.display_name));
+        lines.push("$RP ro.kernel.qemu '0'".to_string());
+        lines.push("$RP ro.boot.qemu '0'".to_string());
+        lines.push("$RP ro.kernel.android.qemud '0'".to_string());
+        lines.push("$RP --delete init.svc.goldfish-logcat 2>/dev/null || true".to_string());
+        lines.push(format!("$RP ro.ah.identity_sig '{id_sig}'"));
     }
-    lines.push(format!("settings put global device_name '{}'", p.display_name));
+    if !is_redroid {
+        lines.push(format!("settings put global device_name '{}' 2>/dev/null || true", p.display_name));
+    }
 
     let local_script = data_root
         .join("phones")
@@ -850,18 +1404,70 @@ fn apply_identity_with_resetprop(
         let _ = std::fs::create_dir_all(parent);
     }
     let content = lines.join("\n") + "\n";
-    std::fs::write(&local_script, content).map_err(|e| e.to_string())?;
+    std::fs::write(&local_script, &content).map_err(|e| e.to_string())?;
 
-    let mut push_sh = adb::hidden_command(&adb_bin);
-    push_sh.args([
-        "-s",
-        serial,
-        "push",
-        &local_script.to_string_lossy(),
-        "/data/local/tmp/apply_identity.sh",
-    ]);
-    adb::run_command_with_timeout(&mut push_sh, 15)?;
-    adb::adb_shell_timeout(serial, &["sh", "/data/local/tmp/apply_identity.sh"], 20)?;
+    if is_redroid {
+        // Persist early-boot script, root post-boot script, and init rc inside /vendor so future boots
+        // apply identity BEFORE zygote starts AND run full-root Wi-Fi/battery/debug-cloak from init!
+        let local_rc = data_root.join("phones").join(&phone.id).join("ah_early_boot.rc");
+        let _ = std::fs::write(&local_rc, build_early_boot_rc());
+        let local_post = data_root.join("phones").join(&phone.id).join("ah_post_boot_root.sh");
+        let post_content = build_redroid_post_boot_batch_script(data_root, phone, None, 0);
+        let _ = std::fs::write(&local_post, &post_content);
+        let _ = adb::adb_shell_timeout(
+            serial,
+            &["mount -o rw,remount /vendor 2>/dev/null || mount -o rw,remount / 2>/dev/null || true"],
+            6,
+        );
+        let mut push_early = adb::hidden_command(&adb_bin);
+        push_early.args([
+            "-s",
+            serial,
+            "push",
+            &local_script.to_string_lossy(),
+            "/vendor/bin/ah_early_boot.sh",
+        ]);
+        adb::run_command_with_timeout(&mut push_early, 15)?;
+
+        let mut push_post = adb::hidden_command(&adb_bin);
+        push_post.args([
+            "-s",
+            serial,
+            "push",
+            &local_post.to_string_lossy(),
+            "/vendor/bin/ah_post_boot_root.sh",
+        ]);
+        let _ = adb::run_command_with_timeout(&mut push_post, 15);
+
+        let mut push_rc = adb::hidden_command(&adb_bin);
+        push_rc.args([
+            "-s",
+            serial,
+            "push",
+            &local_rc.to_string_lossy(),
+            "/vendor/etc/init/ah_early_boot.rc",
+        ]);
+        let _ = adb::run_command_with_timeout(&mut push_rc, 10);
+
+        adb::adb_shell_timeout(
+            serial,
+            &[
+                "chmod 0755 /vendor/bin/ah_early_boot.sh /vendor/bin/ah_post_boot_root.sh && chmod 0644 /vendor/etc/init/ah_early_boot.rc && chown root:root /vendor/bin/ah_early_boot.sh /vendor/bin/ah_post_boot_root.sh /vendor/etc/init/ah_early_boot.rc && sh /vendor/bin/ah_early_boot.sh && sync",
+            ],
+            20,
+        )?;
+    } else {
+        let mut push_sh = adb::hidden_command(&adb_bin);
+        push_sh.args([
+            "-s",
+            serial,
+            "push",
+            &local_script.to_string_lossy(),
+            "/data/local/tmp/apply_identity.sh",
+        ]);
+        adb::run_command_with_timeout(&mut push_sh, 15)?;
+        adb::adb_shell_timeout(serial, &["sh", "/data/local/tmp/apply_identity.sh"], 20)?;
+    }
 
     if !digits_only.is_empty() && serial.starts_with("emulator-") {
         let mut phone_cmd = adb::hidden_command(&adb_bin);
@@ -907,7 +1513,7 @@ fn reapply_post_zygote_sim_props(data_root: &Path, serial: &str, phone: &phones:
     };
     let script = format!(
         "#!/system/bin/sh\n\
-         RP=/data/local/tmp/resetprop\n\
+         RP=/vendor/bin/resetprop; [ -x \"$RP\" ] || RP=/data/local/tmp/resetprop\n\
          $RP -n gsm.sim.state 'READY'\n\
          $RP -n gsm.sim.operator.alpha '{sim_op}'\n\
          $RP -n gsm.operator.alpha '{sim_op}'\n\
@@ -963,8 +1569,19 @@ fn reapply_post_zygote_sim_props(data_root: &Path, serial: &str, phone: &phones:
 /// - Discharges naturally until <= 15%, then plugs in AC charger (`ac=1`, `status=2`).
 /// - Charges naturally until >= 95%, then unplugs (`ac=0`, `status=3`) and repeats forever.
 pub fn build_battery_daemon_script(initial_level: u8) -> String {
-    let lvl = initial_level.clamp(15, 95);
-    let init_charging = if lvl <= 15 { 1 } else { 0 };
+    let (init_block, lvl_expr, chg_expr) = if initial_level == 0 {
+        (
+            "R0=$(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -d ' \\n')\n\
+             INIT_LVL=$((15 + (${R0:-42} % 81)))\n\
+             INIT_CHG=0; [ \"$INIT_LVL\" -le 15 ] && INIT_CHG=1\n",
+            "$INIT_LVL".to_string(),
+            "$INIT_CHG".to_string(),
+        )
+    } else {
+        let lvl = initial_level.clamp(15, 95);
+        let chg = if lvl <= 15 { 1 } else { 0 };
+        ("", lvl.to_string(), chg.to_string())
+    };
     format!(
         "#!/system/bin/sh\n\
          PIDFILE=/data/local/tmp/ah_battery_sim.pid\n\
@@ -972,6 +1589,7 @@ pub fn build_battery_daemon_script(initial_level: u8) -> String {
            OLD=$(cat \"$PIDFILE\" 2>/dev/null)\n\
            [ -n \"$OLD\" ] && kill \"$OLD\" 2>/dev/null || true\n\
          fi\n\
+         {init_block}\
          apply_batt() {{\n\
            L=$1; CHG=$2\n\
            if [ \"$CHG\" -eq 1 ]; then\n\
@@ -990,14 +1608,14 @@ pub fn build_battery_daemon_script(initial_level: u8) -> String {
            dumpsys battery set present 1 >/dev/null 2>&1\n\
          }}\n\
          for _i in 1 2 3 4 5 6 7 8; do\n\
-           apply_batt {lvl} {init_charging}\n\
-           dumpsys battery 2>/dev/null | grep -q \"level: {lvl}\" && break\n\
+           apply_batt \"{lvl_expr}\" \"{chg_expr}\"\n\
+           dumpsys battery 2>/dev/null | grep -q \"level: {lvl_expr}\" && break\n\
            sleep 1\n\
          done\n\
          nohup sh -c '\n\
            echo $$ > /data/local/tmp/ah_battery_sim.pid\n\
-           LVL={lvl}\n\
-           CHG={init_charging}\n\
+           LVL=$1\n\
+           CHG=$2\n\
            rand_num() {{ R=$(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -d \" \\n\"); echo \"${{R:-50}}\"; }}\n\
            while true; do\n\
              R=$(rand_num)\n\
@@ -1031,7 +1649,7 @@ pub fn build_battery_daemon_script(initial_level: u8) -> String {
              dumpsys battery set voltage \"$MV\" >/dev/null 2>&1\n\
              dumpsys battery set temp \"$TMP\" >/dev/null 2>&1\n\
            done\n\
-         ' >/dev/null 2>&1 &\n"
+         ' ah_batt \"{lvl_expr}\" \"{chg_expr}\" </dev/null >/dev/null 2>&1 &\n"
     )
 }
 
@@ -1088,7 +1706,7 @@ EOF_HAPD\n\
          ip link set wlan1 down 2>/dev/null || true\n\
          ip link set wlan1 address {bssid} 2>/dev/null || true\n\
          ip link set wlan1 up 2>/dev/null || true\n\
-         ip addr replace 192.168.43.1/24 dev wlan1 2>/dev/null || true\n\
+         ip addr replace 192.168.1.1/24 dev wlan1 2>/dev/null || true\n\
          echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || true\n\
          echo 1 > /proc/sys/net/ipv4/conf/all/arp_ignore 2>/dev/null || true\n\
          echo 2 > /proc/sys/net/ipv4/conf/all/arp_announce 2>/dev/null || true\n\
@@ -1097,16 +1715,16 @@ EOF_HAPD\n\
          echo 0 > /proc/sys/net/ipv4/conf/wlan1/rp_filter 2>/dev/null || true\n\
          /vendor/bin/hw/hostapd -B /data/local/tmp/ah_hostapd.conf >/data/local/tmp/ah_hostapd.log 2>&1 || true\n\
          sleep 1\n\
-         ip addr replace 192.168.43.1/24 dev wlan1 2>/dev/null || true\n\
-         /system/bin/dnsmasq --interface=wlan1 --bind-interfaces --listen-address=192.168.43.1 --dhcp-range=192.168.43.10,192.168.43.50,255.255.255.0,12h --dhcp-option=3,192.168.43.1 --dhcp-option=6,8.8.8.8,1.1.1.1 --dhcp-leasefile=/data/local/tmp/ah_dhcp.leases --pid-file=/data/local/tmp/ah_dnsmasq.pid 2>/dev/null || true\n\
-         iptables -t nat -C POSTROUTING -s 192.168.43.0/24 -o eth0 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s 192.168.43.0/24 -o eth0 -j MASQUERADE 2>/dev/null || true\n\
+         ip addr replace 192.168.1.1/24 dev wlan1 2>/dev/null || true\n\
+         /system/bin/dnsmasq --interface=wlan1 --bind-interfaces --listen-address=192.168.1.1 --dhcp-range=192.168.1.15,192.168.1.60,255.255.255.0,12h --dhcp-option=3,192.168.1.1 --dhcp-option=6,8.8.8.8,1.1.1.1 --dhcp-leasefile=/data/local/tmp/ah_dhcp.leases --pid-file=/data/local/tmp/ah_dnsmasq.pid 2>/dev/null || true\n\
+         iptables -t nat -C POSTROUTING -s 192.168.1.0/24 -o eth0 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s 192.168.1.0/24 -o eth0 -j MASQUERADE 2>/dev/null || true\n\
          iptables -C FORWARD -i wlan1 -o eth0 -j ACCEPT 2>/dev/null || iptables -A FORWARD -i wlan1 -o eth0 -j ACCEPT 2>/dev/null || true\n\
          iptables -C FORWARD -i eth0 -o wlan1 -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -A FORWARD -i eth0 -o wlan1 -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true\n\
          ip rule add pref 500 to 10.0.2.0/24 lookup main 2>/dev/null || true\n\
-         ip rule add pref 600 to 192.168.43.0/24 lookup main 2>/dev/null || true\n\
+         ip rule add pref 600 to 192.168.1.0/24 lookup main 2>/dev/null || true\n\
          ip rule add pref 25000 lookup main 2>/dev/null || true\n\
          cmd wifi set-wifi-enabled enabled >/dev/null 2>&1 || true\n\
-         sleep 2\n\
+         sleep 1\n\
          cmd wifi connect-network '{ssid}' wpa2 '{pass}' >/dev/null 2>&1 || true\n"
     )
 }
@@ -1255,11 +1873,12 @@ fn sync_berberis_translator_if_needed(adb_bin: &PathBuf, serial: &str) -> bool {
 
 /// Builds the post-boot shell command for `qemu-redroid` guests:
 /// 1. Grants world rw on `/dev/dma_heap/system` so 64-bit Codec2 video decoders work for all apps.
-/// 2. Online-grows `/dev/vda` ext4 via a temporary mount point (needed because initrd hides `/mnt/upper` on `switch_root`).
-/// 3. Binds the virtual Cuttlefish AIDL RIL modem and restarts `vendor.ril-daemon`.
+/// 2. Online-grows `/dev/vda` ext4 via a temporary mount point only when `/data` is still < 14 GiB.
+/// 3. Binds the virtual Cuttlefish AIDL RIL modem and restarts `vendor.ril-daemon` only if needed.
 pub fn build_redroid_post_boot_cmd() -> &'static str {
     "chmod 0666 /dev/dma_heap/system 2>/dev/null || true; \
-     if [ -x /system/bin/resize2fs ]; then \
+     DF_KB=$(df -k /data 2>/dev/null | awk 'NR==2{print $2}'); \
+     if [ -x /system/bin/resize2fs ] && [ \"${DF_KB:-0}\" -lt 14000000 ]; then \
        for dev in /dev/vda /dev/block/vda; do \
          if [ -b \"$dev\" ]; then \
            mkdir -p /mnt/ah_grow 2>/dev/null || true; \
@@ -1274,9 +1893,11 @@ pub fn build_redroid_post_boot_cmd() -> &'static str {
          fi; \
        done; \
      fi; \
-     [ -x /vendor/bin/ah_setup_modem.sh ] && /vendor/bin/ah_setup_modem.sh; \
-     setprop vendor.qemu.vport.modem /dev/ah_modem; \
-     setprop ctl.restart vendor.ril-daemon"
+     if [ ! -e /dev/ah_modem ] || [ \"$(getprop init.svc.vendor.ril-daemon 2>/dev/null)\" != 'running' ]; then \
+       [ -x /vendor/bin/ah_setup_modem.sh ] && /vendor/bin/ah_setup_modem.sh; \
+       setprop vendor.qemu.vport.modem /dev/ah_modem; \
+       setprop ctl.restart vendor.ril-daemon; \
+     fi"
 }
 
 fn push_and_run_script(data_root: &Path, phone_id: &str, serial: &str, name: &str, content: &str, timeout_secs: u64) {
@@ -1299,7 +1920,7 @@ fn push_and_run_script(data_root: &Path, phone_id: &str, serial: &str, name: &st
 
 pub fn apply_identity_live(data_root: &Path, phone: &phones::PhoneProfile) -> Result<String, String> {
     let serial = adb::resolve_online_serial(&phone.runtime, &phone.adb_serial)?;
-    let restarted = apply_identity_with_resetprop(data_root, &serial, phone)?;
+    let restarted = apply_identity_with_resetprop(data_root, &serial, phone, true)?;
     if restarted {
         std::thread::sleep(std::time::Duration::from_secs(12));
         for _ in 0..15 {
@@ -1319,6 +1940,96 @@ pub fn apply_identity_live(data_root: &Path, phone: &phones::PhoneProfile) -> Re
     Ok(serial)
 }
 
+/// Builds a single consolidated post-boot shell script for `qemu-redroid` so all post-boot
+/// setup (debug/SIM props, timezone, GPS, Android settings, dma_heap/ext4/RIL check, battery daemon,
+/// and background virtual Wi-Fi AP) executes in ONE ADB roundtrip in parallel with `scrcpy`.
+pub fn build_redroid_post_boot_batch_script(
+    data_root: &Path,
+    phone: &phones::PhoneProfile,
+    local_proxy_port: Option<u16>,
+    init_batt: u8,
+) -> String {
+    let sim: Value = serde_json::from_str(&phone.sim_json).unwrap_or(Value::Null);
+    let (def_mcc, def_mnc, _) = phones::country_sim_meta(&phone.country);
+    let sim_op = sim
+        .get("operator_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&phone.carrier);
+    let mcc = sim.get("mcc").and_then(|v| v.as_str()).unwrap_or(def_mcc);
+    let mnc = sim.get("mnc").and_then(|v| v.as_str()).unwrap_or(def_mnc);
+    let iso = phone.country.to_lowercase();
+    let p = get_preset_props(&phone.preset);
+    let up = phones::resolve_phone_uptime_profile(data_root, phone);
+    let boot_epoch_ms = up.boot_epoch_sec.saturating_mul(1000);
+    let batt_script = build_battery_daemon_script(init_batt);
+    let wifi_script = build_redroid_wifi_script(phone);
+    let redroid_cmd = build_redroid_post_boot_cmd();
+    let proxy_block = if let Some(port) = local_proxy_port {
+        format!(
+            "settings put global http_proxy '127.0.0.1:{port}' 2>/dev/null || true\n\
+             settings put global private_dns_mode off 2>/dev/null || true\n"
+        )
+    } else {
+        String::new()
+    };
+
+    format!(
+        "#!/system/bin/sh\n\
+         RP=/vendor/bin/resetprop; [ -x \"$RP\" ] || RP=/data/local/tmp/resetprop\n\
+         if [ -x \"$RP\" ]; then\n\
+           $RP ro.adb.secure '0'\n\
+           $RP ro.debuggable '0'\n\
+           $RP ro.secure '1'\n\
+           $RP -n gsm.sim.state 'READY'\n\
+           $RP -n gsm.sim.operator.alpha '{sim_op}'\n\
+           $RP -n gsm.operator.alpha '{sim_op}'\n\
+           $RP -n gsm.sim.operator.numeric '{mcc}{mnc}'\n\
+           $RP -n gsm.operator.numeric '{mcc}{mnc}'\n\
+           $RP -n gsm.sim.operator.iso-country '{iso}'\n\
+           $RP -n gsm.operator.iso-country '{iso}'\n\
+           $RP -n persist.radio.nitz_lons_0 '{sim_op}'\n\
+           $RP -n persist.radio.nitz_plmn_0 '{mcc}{mnc}'\n\
+           $RP ro.runtime.firstboot '{boot_epoch_ms}'\n\
+           $RP -n persist.sys.boot.reason.history 'reboot,ota,{}'\n\
+         fi\n\
+         setprop persist.sys.timezone '{}' 2>/dev/null || true\n\
+         service call alarm 3 s16 '{}' >/dev/null 2>&1 || true\n\
+         settings put global auto_time_zone 0 2>/dev/null || true\n\
+         settings put secure mock_location_coords '{},{}' 2>/dev/null || true\n\
+         settings put global device_name '{}' 2>/dev/null || true\n\
+         settings put secure bluetooth_name '{}' 2>/dev/null || true\n\
+         settings put global boot_count '{}' 2>/dev/null || true\n\
+         settings put global device_provisioned 1 2>/dev/null || true\n\
+         settings put secure user_setup_complete 1 2>/dev/null || true\n\
+         settings put global bluetooth_on 0 2>/dev/null || true\n\
+         settings put global window_animation_scale 0.5 2>/dev/null || true\n\
+         settings put global transition_animation_scale 0.5 2>/dev/null || true\n\
+         settings put global animator_duration_scale 0.5 2>/dev/null || true\n\
+         settings put global stay_on_while_plugged_in 3 2>/dev/null || true\n\
+         {proxy_block}\
+         {redroid_cmd}\n\
+         cat > /data/local/tmp/ah_battery_sim.sh << 'EOF_AH_BATT_OUTER'\n\
+{batt_script}\n\
+EOF_AH_BATT_OUTER\n\
+         chmod 755 /data/local/tmp/ah_battery_sim.sh\n\
+         sh /data/local/tmp/ah_battery_sim.sh\n\
+         cat > /data/local/tmp/ah_wifi_setup.sh << 'EOF_AH_WIFI_OUTER'\n\
+{wifi_script}\n\
+EOF_AH_WIFI_OUTER\n\
+         chmod 755 /data/local/tmp/ah_wifi_setup.sh\n\
+         nohup sh /data/local/tmp/ah_wifi_setup.sh </dev/null >/data/local/tmp/ah_wifi_setup.log 2>&1 &\n\
+         while true; do sleep 3600; done\n",
+        up.boot_epoch_sec,
+        phone.timezone,
+        phone.timezone,
+        phone.gps_lat,
+        phone.gps_lon,
+        p.display_name,
+        p.display_name,
+        up.boot_count,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_boot_provisioner(
     data_root: PathBuf,
@@ -1330,16 +2041,28 @@ pub fn spawn_boot_provisioner(
     cancel: Arc<AtomicBool>,
 ) {
     tokio::spawn(async move {
+        let splash_close = Arc::new(AtomicBool::new(false));
+        let splash_anchor: Arc<Mutex<Option<(i32, i32)>>> = Arc::new(Mutex::new(None));
+        if open_scrcpy {
+            spawn_boot_loading_splash(
+                phone.name.clone(),
+                splash_close.clone(),
+                cancel.clone(),
+                splash_anchor.clone(),
+            );
+        }
+
         let mut online_serial = None;
-        for _ in 0..90 {
+        for _ in 0..360 {
             if cancel.load(Ordering::SeqCst) {
+                splash_close.store(true, Ordering::SeqCst);
                 return;
             }
             let rt = phone.runtime.clone();
             let stored = phone.adb_serial.clone();
             let poll = tokio::task::spawn_blocking(move || {
                 let s = adb::resolve_online_serial(&rt, &stored).ok()?;
-                let booted = adb::adb_shell_timeout(&s, &["getprop", "sys.boot_completed"], 6).ok()?;
+                let booted = adb::adb_shell_timeout(&s, &["getprop", "sys.boot_completed"], 4).ok()?;
                 if booted.trim() == "1" {
                     Some(s)
                 } else {
@@ -1354,13 +2077,15 @@ pub fn spawn_boot_provisioner(
                 online_serial = Some(s);
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
 
         if cancel.load(Ordering::SeqCst) {
+            splash_close.store(true, Ordering::SeqCst);
             return;
         }
         let Some(serial) = online_serial else {
+            splash_close.store(true, Ordering::SeqCst);
             return;
         };
 
@@ -1368,7 +2093,7 @@ pub fn spawn_boot_provisioner(
         let s_clone = serial.clone();
         let p_clone = phone.clone();
         let apply_res = tokio::task::spawn_blocking(move || {
-            apply_identity_with_resetprop(&dr, &s_clone, &p_clone)
+            apply_identity_with_resetprop(&dr, &s_clone, &p_clone, false)
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
@@ -1377,16 +2102,17 @@ pub fn spawn_boot_provisioner(
             return;
         }
 
+        let did_zygote_restart = matches!(apply_res, Ok(true));
         match apply_res {
             Ok(true) => {
-                // Wait briefly for zygote teardown, then poll launcher/systemui/phone until UI is back
+                // Only hit on first boot or identity change: wait for zygote restart to finish
                 for _ in 0..4 {
                     if cancel.load(Ordering::SeqCst) {
                         return;
                     }
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
-                for _ in 0..25 {
+                for _ in 0..50 {
                     if cancel.load(Ordering::SeqCst) {
                         return;
                     }
@@ -1395,7 +2121,7 @@ pub fn spawn_boot_provisioner(
                         let ui = adb::adb_shell_timeout(
                             &s2,
                             &["pidof", "com.android.launcher3", "com.android.systemui", "com.android.phone"],
-                            5,
+                            4,
                         )
                         .unwrap_or_default();
                         !ui.trim().is_empty()
@@ -1405,9 +2131,9 @@ pub fn spawn_boot_provisioner(
                     if ready {
                         break;
                     }
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
             Ok(false) => {}
             Err(err) => {
@@ -1426,98 +2152,106 @@ pub fn spawn_boot_provisioner(
             return;
         }
 
+        // Run post-boot provisioning and scrcpy window launch in parallel so the phone screen
+        // appears immediately after sys.boot_completed=1 (matching QTV Hub's sub-30s boot UX).
         let dr2 = data_root.clone();
         let s3 = serial.clone();
         let p2 = phone.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        let post_boot_fut = tokio::task::spawn_blocking(move || {
             use rand::Rng;
-            reapply_post_zygote_sim_props(&dr2, &s3, &p2);
-            let _ = adb::adb_set_gps(&s3, p2.gps_lat, p2.gps_lon);
-            let _ = adb::adb_set_timezone(&s3, &p2.timezone);
-
-            // Ensure SetupWizard never blocks homescreen / CH Play
-            let _ = adb::adb_shell_timeout(&s3, &["settings", "put", "global", "device_provisioned", "1"], 6);
-            let _ = adb::adb_shell_timeout(&s3, &["settings", "put", "secure", "user_setup_complete", "1"], 6);
-
-            // Launch realistic dynamic battery simulation (random 15%-95%, auto-charge <=15% -> unplug >=95%)
-            let init_batt: u8 = rand::rng().random_range(15..=95);
-            let batt_script = build_battery_daemon_script(init_batt);
-            push_and_run_script(&dr2, &p2.id, &s3, "ah_battery_sim.sh", &batt_script, 12);
-
-            // On qemu-redroid, grow ext4 online if qcow2 was expanded to 16G, ensure /dev/dma_heap/system
-            // permissions for 64-bit Codec2, bind Cuttlefish AIDL RIL modem, and start virtual Wi-Fi AP.
             if p2.runtime == "qemu-redroid" {
-                let _ = adb::adb_shell_timeout(&s3, &[build_redroid_post_boot_cmd()], 20);
-                let wifi_script = build_redroid_wifi_script(&p2);
-                push_and_run_script(&dr2, &p2.id, &s3, "ah_wifi_setup.sh", &wifi_script, 15);
-            } else if s3.starts_with("emulator-") {
-                if let Ok(adb_bin) = adb::find_adb() {
-                    let bars: u8 = rand::rng().random_range(1..=4);
-                    let mut cmd = adb::hidden_command(&adb_bin);
-                    cmd.args(["-s", &s3, "emu", "gsm", "signal-profile", &bars.to_string()]);
-                    let _ = adb::run_command_with_timeout(&mut cmd, 6);
+                if did_zygote_restart {
+                    // First boot / identity change: launch the newly installed root post-boot script in background
+                    let _ = adb::adb_shell_timeout(
+                        &s3,
+                        &["nohup sh /vendor/bin/ah_post_boot_root.sh </dev/null >/data/local/tmp/ah_post_boot_root.log 2>&1 &"],
+                        10,
+                    );
+                }
+                // On fast-path boots, Android init already launched /vendor/bin/ah_post_boot_root.sh as root
+                // on property:sys.boot_completed=1! Only dynamic per-session proxy needs to be applied via ADB.
+                if let Some(port) = local_proxy_port {
+                    let _ = adb::adb_shell_timeout(
+                        &s3,
+                        &[&format!(
+                            "settings put global http_proxy '127.0.0.1:{port}'; settings put global private_dns_mode off"
+                        )],
+                        8,
+                    );
+                }
+            } else {
+                let init_batt: u8 = rand::rng().random_range(15..=95);
+                reapply_post_zygote_sim_props(&dr2, &s3, &p2);
+                let _ = adb::adb_set_gps(&s3, p2.gps_lat, p2.gps_lon);
+                let _ = adb::adb_set_timezone(&s3, &p2.timezone);
+
+                let _ = adb::adb_shell_timeout(
+                    &s3,
+                    &[
+                        "settings put global device_provisioned 1; \
+                         settings put secure user_setup_complete 1; \
+                         settings put global window_animation_scale 0.5; \
+                         settings put global transition_animation_scale 0.5; \
+                         settings put global animator_duration_scale 0.5; \
+                         settings put global stay_on_while_plugged_in 3",
+                    ],
+                    10,
+                );
+
+                let batt_script = build_battery_daemon_script(init_batt);
+                push_and_run_script(&dr2, &p2.id, &s3, "ah_battery_sim.sh", &batt_script, 12);
+
+                if s3.starts_with("emulator-") {
+                    if let Ok(adb_bin) = adb::find_adb() {
+                        let bars: u8 = rand::rng().random_range(1..=4);
+                        let mut cmd = adb::hidden_command(&adb_bin);
+                        cmd.args(["-s", &s3, "emu", "gsm", "signal-profile", &bars.to_string()]);
+                        let _ = adb::run_command_with_timeout(&mut cmd, 6);
+                    }
+                }
+                if let Some(port) = local_proxy_port {
+                    let _ = adb::adb_shell_timeout(
+                        &s3,
+                        &[&format!(
+                            "settings put global http_proxy 127.0.0.1:{port}; settings put global private_dns_mode off"
+                        )],
+                        8,
+                    );
                 }
             }
+        });
 
-            let _ = adb::adb_shell_timeout(
-                &s3,
-                &["settings", "put", "global", "window_animation_scale", "0.5"],
-                6,
-            );
-            let _ = adb::adb_shell_timeout(
-                &s3,
-                &["settings", "put", "global", "transition_animation_scale", "0.5"],
-                6,
-            );
-            let _ = adb::adb_shell_timeout(
-                &s3,
-                &["settings", "put", "global", "animator_duration_scale", "0.5"],
-                6,
-            );
-            let _ = adb::adb_shell_timeout(
-                &s3,
-                &["settings", "put", "global", "stay_on_while_plugged_in", "3"],
-                6,
-            );
-            if let Some(port) = local_proxy_port {
-                let _ = adb::adb_shell_timeout(
-                    &s3,
-                    &["settings", "put", "global", "http_proxy", &format!("127.0.0.1:{port}")],
-                    6,
-                );
-                let _ = adb::adb_shell_timeout(
-                    &s3,
-                    &["settings", "put", "global", "private_dns_mode", "off"],
-                    6,
-                );
+        let scrcpy_fut = async {
+            if !open_scrcpy {
+                return Ok::<(), String>(());
             }
-        })
-        .await;
-
-        if cancel.load(Ordering::SeqCst) {
-            return;
-        }
-
-        if open_scrcpy {
-            let title = format!("{} [{}]", phone.name, phone.preset);
+            let title = format!("{} ✓", phone.name);
             let rv = running_viewers.clone();
             let pid_s = phone.id.clone();
             let ser_s = serial.clone();
             let muted = phone.muted;
+            let anchor = *splash_anchor.lock().unwrap();
+            let close_fl = splash_close.clone();
             let scrcpy_res = tokio::task::spawn_blocking(move || {
-                launch_scrcpy_for_phone_opts(&rv, &pid_s, &ser_s, &title, muted)
+                launch_scrcpy_for_phone_styled(&rv, &pid_s, &ser_s, &title, muted, anchor, Some(close_fl))
             })
             .await
             .unwrap_or_else(|e| Err(e.to_string()));
-            if let Err(err) = scrcpy_res {
-                if let Ok(conn) = db_arc.lock() {
-                    db::log_event(
-                        &conn,
-                        "WARN",
-                        "scrcpy",
-                        &format!("Auto-open scrcpy failed for '{}': {err}", phone.name),
-                    );
-                }
+            if scrcpy_res.is_err() {
+                splash_close.store(true, Ordering::SeqCst);
+            }
+            scrcpy_res.map(|_| ())
+        };
+
+        let (_post_res, scrcpy_res) = tokio::join!(post_boot_fut, scrcpy_fut);
+        if let Err(err) = scrcpy_res {
+            if let Ok(conn) = db_arc.lock() {
+                db::log_event(
+                    &conn,
+                    "WARN",
+                    "scrcpy",
+                    &format!("Auto-open scrcpy failed for '{}': {err}", phone.name),
+                );
             }
         }
 
@@ -1595,8 +2329,8 @@ mod tests {
     #[test]
     fn battery_daemon_enforces_15_to_95_cycle() {
         let s = build_battery_daemon_script(52);
-        assert!(s.contains("LVL=52"));
-        assert!(s.contains("CHG=0"));
+        assert!(s.contains("\"52\""));
+        assert!(s.contains("\"0\""));
         assert!(s.contains("-le 15"));
         assert!(s.contains("-ge 95"));
         assert!(s.contains("dumpsys battery set present 1"));
@@ -1604,8 +2338,11 @@ mod tests {
         assert!(s.contains("grep -q \"level: 52\""));
 
         let s_low = build_battery_daemon_script(10);
-        assert!(s_low.contains("LVL=15"));
-        assert!(s_low.contains("CHG=1"));
+        assert!(s_low.contains("\"15\""));
+        assert!(s_low.contains("\"1\""));
+
+        let s_rand = build_battery_daemon_script(0);
+        assert!(s_rand.contains("INIT_LVL=$((15 +"));
     }
 
     #[test]
@@ -1655,5 +2392,61 @@ mod tests {
         assert!(w.contains("/system/bin/dnsmasq"));
         assert!(w.contains("MASQUERADE"));
         assert!(w.contains("cmd wifi connect-network 'NTT-FLETS-5G-1688' wpa2"));
+    }
+
+    #[test]
+    fn early_boot_rc_and_fast_post_boot_batch_are_well_formed() {
+        let rc = build_early_boot_rc();
+        assert!(rc.contains("on post-fs-data\n    exec - root root -- /system/bin/sh /vendor/bin/ah_early_boot.sh"));
+        assert!(rc.contains("on property:init.svc.console=running\n    stop console"));
+        assert!(rc.contains("on property:init.svc.vendor.bluetooth-1-1=running\n    stop vendor.bluetooth-1-1"));
+        assert!(rc.contains("on property:init.svc.vendor.bluetooth-1-1=restarting\n    stop vendor.bluetooth-1-1"));
+        assert!(rc.contains("service ah_post_boot /system/bin/sh /vendor/bin/ah_post_boot_root.sh"));
+        assert!(rc.contains("on property:sys.boot_completed=1\n    start ah_post_boot"));
+
+        let tmp = std::env::temp_dir().join(format!("ah_fastboot_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut phone = phones::PhoneProfile {
+            id: "8ce71d02-345d-4532-8f78-e553191e1eb0".into(),
+            name: "test s23u".into(),
+            preset: "lab-d".into(),
+            platform: "android14-qemu".into(),
+            runtime: "qemu-redroid".into(),
+            adb_serial: "127.0.0.1:6300".into(),
+            country: "VN".into(),
+            locale: "vi-VN".into(),
+            timezone: "Asia/Ho_Chi_Minh".into(),
+            carrier: "Viettel".into(),
+            proxy: String::new(),
+            state: "booting".into(),
+            muted: false,
+            rest_mode: false,
+            folder: String::new(),
+            tags: "[]".into(),
+            notes: String::new(),
+            gps_lat: 21.0285,
+            gps_lon: 105.8542,
+            sim_json: "{}".into(),
+            proxy_rotation: "[]".into(),
+            arm_mode: "ndk-arm64".into(),
+            uptime_days: 18,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let sig1 = compute_identity_signature(&tmp, &phone);
+        let sig2 = compute_identity_signature(&tmp, &phone);
+        assert_eq!(sig1, sig2);
+        assert_eq!(sig1.len(), 16);
+        phone.preset = "poco-f6".into();
+        assert_ne!(sig1, compute_identity_signature(&tmp, &phone));
+
+        let batch = build_redroid_post_boot_batch_script(&tmp, &phone, Some(28100), 64);
+        assert!(batch.contains("$RP ro.debuggable '0'"));
+        assert!(batch.contains("$RP ro.secure '1'"));
+        assert!(batch.contains("bluetooth_on 0"));
+        assert!(batch.contains("http_proxy '127.0.0.1:28100'"));
+        assert!(batch.contains("nohup sh /data/local/tmp/ah_wifi_setup.sh </dev/null"));
+        assert!(batch.contains("\"64\""));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
