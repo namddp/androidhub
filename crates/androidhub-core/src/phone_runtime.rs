@@ -819,7 +819,7 @@ pub fn compute_identity_signature(data_root: &Path, phone: &phones::PhoneProfile
     let storage_gib = crate::qemu_runner::preset_storage_gib(&phone.preset);
 
     let payload = format!(
-        "ah-early-v14|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|berberis-0.2.3",
+        "ah-early-v15|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|berberis-0.2.3",
         phone.preset,
         p.model,
         p.fingerprint,
@@ -841,6 +841,7 @@ pub fn compute_identity_signature(data_root: &Path, phone: &phones::PhoneProfile
         GRALLOC_AH_64_MD5,
         GRALLOC_AH_32_MD5,
         AH_TOUCHD_MD5,
+        BT_HAL_PATCHED_MD5,
     );
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in payload.as_bytes() {
@@ -870,12 +871,6 @@ on property:init.svc.adbd=running
 
 on property:init.svc.console=running
     stop console
-
-on property:init.svc.vendor.bluetooth-1-1=running
-    stop vendor.bluetooth-1-1
-
-on property:init.svc.vendor.bluetooth-1-1=restarting
-    stop vendor.bluetooth-1-1
 
 service ah_dbg /apex/com.android.adbd/bin/adbd --root_seclabel=u:r:su:s0
     class late_start
@@ -1145,6 +1140,7 @@ fn apply_identity_with_resetprop(
         ah_gralloc_ready = sync_gralloc_ah_shim_if_needed(&adb_bin, serial);
         let _ = sync_gralloc_gbm_patch_if_needed(&adb_bin, serial);
         ah_touchd_ready = sync_ah_touchd_if_needed(&adb_bin, serial);
+        let _ = sync_bt_hal_patch_if_needed(&adb_bin, serial);
     }
     if phone.arm_mode == "x86-only" {
         lines.push("$RP ro.enable.native.bridge.exec '0'".to_string());
@@ -1814,6 +1810,121 @@ EOF_HAPD\n\
 pub const GRALLOC_AH_64_MD5: &str = "2867daab3a26834e67977acdd2392b7f";
 pub const GRALLOC_AH_32_MD5: &str = "3dc32f9b826de32604e61f6e0e052c07";
 
+/// Expected MD5 hashes of Redroid 14's `/vendor/bin/hw/android.hardware.bluetooth@1.1-service.sim`
+/// (stock vs 6-byte patched). Fixes two upstream Redroid 14 / AOSP 14 bugs in RootCanal HIDL 1.1:
+/// 1. `Address` struct +0x10 ABI skew between `bluetooth_hci.cc` and `librootcanal` (caused
+///    `Invalid address` SIGABRT even on the default MAC and wrote BD_ADDR at +0x20 instead of +0x10).
+/// 2. Clang CFI abort in `__cfi_check_fail` when `LinkLayerController::Reset` calls Rust
+///    `link_manager_destroy` across C++/Rust FFI.
+/// With this 6-byte fix, native Android Bluetooth turns ON at 0% CPU and exposes the exact
+/// `vendor.bt.rootcanal_mac_address` in `Settings -> About phone -> Bluetooth address`.
+pub const BT_HAL_STOCK_MD5: &str = "9fd7f87ebfcf6c65b37551d2ec1cb4ee";
+pub const BT_HAL_PATCHED_MD5: &str = "12896a95320dc5be5022754e72785494";
+
+/// Applies the 6 verified byte fixes to stock Redroid 14 `android.hardware.bluetooth@1.1-service.sim`.
+pub fn patch_redroid_bt_hal_bytes(buf: &mut [u8]) -> Result<(), String> {
+    const P1: usize = 0xeaa4d - 0x1000;
+    const P2: usize = 0xeaa9c - 0x1000;
+    const P3: usize = 0xeaaa4 - 0x1000;
+    const P4: usize = 0xeaaa8 - 0x1000;
+    const P5: usize = 0xeaaaf - 0x1000;
+    const P6: usize = 0xe8400 - 0x1000;
+    if buf.len() < P5 + 3 {
+        return Err("Bluetooth HAL binary too small".into());
+    }
+    if buf[P1..P1 + 8] != [0x80, 0xbc, 0x24, 0xc0, 0x00, 0x00, 0x00, 0x00]
+        || buf[P2..P2 + 8] != [0x0f, 0xb7, 0x84, 0x24, 0xbc, 0x00, 0x00, 0x00]
+        || buf[P3..P3 + 4] != [0x66, 0x89, 0x43, 0x24]
+        || buf[P4..P4 + 7] != [0x8b, 0x84, 0x24, 0xb8, 0x00, 0x00, 0x00]
+        || buf[P5..P5 + 3] != [0x89, 0x43, 0x20]
+        || buf[P6..P6 + 4] != [0x50, 0x48, 0x85, 0xff]
+    {
+        return Err("Bluetooth HAL instruction signature mismatch".into());
+    }
+    buf[P1 + 3] = 0xb0;
+    buf[P2 + 4] = 0xac;
+    buf[P3 + 3] = 0x14;
+    buf[P4 + 3] = 0xa8;
+    buf[P5 + 2] = 0x10;
+    buf[P6] = 0xc3;
+    Ok(())
+}
+
+/// Locates staged patched `android.hardware.bluetooth@1.1-service.sim` under `<vm-pack>/berberis/vendor/bin/hw/`.
+pub fn bt_hal_patch_path(vm_pack_dir: &Path) -> PathBuf {
+    vm_pack_dir
+        .join("berberis")
+        .join("vendor")
+        .join("bin")
+        .join("hw")
+        .join("android.hardware.bluetooth@1.1-service.sim")
+}
+
+/// Idempotently deploys the 6-byte patched `/vendor/bin/hw/android.hardware.bluetooth@1.1-service.sim`
+/// via atomic rename (patching directly from the guest's stock binary on the fly if not yet cached).
+#[allow(clippy::ptr_arg)]
+fn sync_bt_hal_patch_if_needed(adb_bin: &PathBuf, serial: &str) -> bool {
+    let remote = "/vendor/bin/hw/android.hardware.bluetooth@1.1-service.sim";
+    let check_cmd = format!("md5sum {remote} 2>/dev/null | grep -q '{BT_HAL_PATCHED_MD5}' && echo OK");
+    if adb::adb_shell_timeout(serial, &[&check_cmd], 8)
+        .unwrap_or_default()
+        .trim()
+        == "OK"
+    {
+        return true;
+    }
+
+    let pack_dir = PathBuf::from(crate::qemu_runner::inspect_vm_environment().vm_pack_dir);
+    let staged = bt_hal_patch_path(&pack_dir);
+    let local_to_push = if staged.exists() {
+        staged.clone()
+    } else {
+        // Pull stock binary from guest, verify signature & patch 6 bytes in memory, then cache
+        let tmp_bin = std::env::temp_dir().join(format!("ah_bt_hal_{}.elf", uuid::Uuid::new_v4().simple()));
+        let mut pull = adb::hidden_command(adb_bin);
+        pull.args(["-s", serial, "pull", remote, &tmp_bin.to_string_lossy()]);
+        if adb::run_command_with_timeout(&mut pull, 20).is_err() {
+            let _ = std::fs::remove_file(&tmp_bin);
+            return false;
+        }
+        let Ok(mut bytes) = std::fs::read(&tmp_bin) else {
+            let _ = std::fs::remove_file(&tmp_bin);
+            return false;
+        };
+        let _ = std::fs::remove_file(&tmp_bin);
+        if patch_redroid_bt_hal_bytes(&mut bytes).is_err() {
+            return false;
+        }
+        if let Some(parent) = staged.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::write(&staged, &bytes).is_err() {
+            return false;
+        }
+        staged.clone()
+    };
+
+    let _ = adb::adb_shell_timeout(
+        serial,
+        &["mount -o rw,remount /vendor 2>/dev/null || mount -o rw,remount / 2>/dev/null || true"],
+        8,
+    );
+    let remote_new = format!("{remote}.new");
+    let mut push = adb::hidden_command(adb_bin);
+    push.args(["-s", serial, "push", &local_to_push.to_string_lossy(), &remote_new]);
+    if adb::run_command_with_timeout(&mut push, 20).is_err() {
+        return false;
+    }
+    let _ = adb::adb_shell_timeout(
+        serial,
+        &[&format!(
+            "chmod 0755 {remote_new} && chown root:shell {remote_new} && stop vendor.bluetooth-1-1 2>/dev/null || true; mv {remote_new} {remote} && sync && start vendor.bluetooth-1-1 2>/dev/null || true"
+        )],
+        10,
+    );
+    true
+}
+
 /// Expected MD5 hash of AndroidHub's open-source kernel `/dev/uinput` touchscreen daemon (`runtime/touch/ah_touchd.c`),
 /// which registers `sec_touchscreen` / `fts_ts` (`INPUT_PROP_DIRECT`, `ABS_MT_PRESSURE`, `ABS_MT_TOUCH_MAJOR/MINOR`)
 /// and streams live finger gestures over QEMU virtio-serial port `ah.touch`.
@@ -2243,7 +2354,9 @@ pub fn build_redroid_post_boot_batch_script(
          settings put global boot_count '{}' 2>/dev/null || true\n\
          settings put global device_provisioned 1 2>/dev/null || true\n\
          settings put secure user_setup_complete 1 2>/dev/null || true\n\
-         settings put global bluetooth_on 0 2>/dev/null || true\n\
+         settings put global bluetooth_on 1 2>/dev/null || true\n\
+         if [ \"$(getprop init.svc.vendor.bluetooth-1-1 2>/dev/null)\" != 'running' ]; then start vendor.bluetooth-1-1 2>/dev/null || true; sleep 0.6; fi\n\
+         cmd bluetooth_manager enable >/dev/null 2>&1 || true\n\
          settings put global private_dns_mode off 2>/dev/null || true\n\
          echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || true\n\
          echo 1 > /proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null || true\n\
@@ -2966,12 +3079,38 @@ mod tests {
     }
 
     #[test]
+    fn bt_hal_patcher_applies_6_byte_abi_and_cfi_fix_safely() {
+        let mut fake = vec![0u8; 0xf0000];
+        let p1 = 0xeaa4d - 0x1000;
+        let p2 = 0xeaa9c - 0x1000;
+        let p3 = 0xeaaa4 - 0x1000;
+        let p4 = 0xeaaa8 - 0x1000;
+        let p5 = 0xeaaaf - 0x1000;
+        let p6 = 0xe8400 - 0x1000;
+        assert!(patch_redroid_bt_hal_bytes(&mut fake).is_err());
+        fake[p1..p1 + 8].copy_from_slice(&[0x80, 0xbc, 0x24, 0xc0, 0x00, 0x00, 0x00, 0x00]);
+        fake[p2..p2 + 8].copy_from_slice(&[0x0f, 0xb7, 0x84, 0x24, 0xbc, 0x00, 0x00, 0x00]);
+        fake[p3..p3 + 4].copy_from_slice(&[0x66, 0x89, 0x43, 0x24]);
+        fake[p4..p4 + 7].copy_from_slice(&[0x8b, 0x84, 0x24, 0xb8, 0x00, 0x00, 0x00]);
+        fake[p5..p5 + 3].copy_from_slice(&[0x89, 0x43, 0x20]);
+        fake[p6..p6 + 4].copy_from_slice(&[0x50, 0x48, 0x85, 0xff]);
+        assert!(patch_redroid_bt_hal_bytes(&mut fake).is_ok());
+        assert_eq!(fake[p1 + 3], 0xb0);
+        assert_eq!(fake[p2 + 4], 0xac);
+        assert_eq!(fake[p3 + 3], 0x14);
+        assert_eq!(fake[p4 + 3], 0xa8);
+        assert_eq!(fake[p5 + 2], 0x10);
+        assert_eq!(fake[p6], 0xc3);
+        // Must refuse to double-patch already patched bytes
+        assert!(patch_redroid_bt_hal_bytes(&mut fake).is_err());
+    }
+
+    #[test]
     fn early_boot_rc_and_fast_post_boot_batch_are_well_formed() {
         let rc = build_early_boot_rc();
         assert!(rc.contains("on post-fs-data\n    exec - root root -- /system/bin/sh /vendor/bin/ah_early_boot.sh"));
         assert!(rc.contains("on property:init.svc.console=running\n    stop console"));
-        assert!(rc.contains("on property:init.svc.vendor.bluetooth-1-1=running\n    stop vendor.bluetooth-1-1"));
-        assert!(rc.contains("on property:init.svc.vendor.bluetooth-1-1=restarting\n    stop vendor.bluetooth-1-1"));
+        assert!(!rc.contains("stop vendor.bluetooth-1-1"));
         assert!(rc.contains("service ah_dbg /apex/com.android.adbd/bin/adbd --root_seclabel=u:r:su:s0"));
         assert!(rc.contains("on property:apexd.status=ready\n    stop adbd\n    start ah_dbg"));
         assert!(rc.contains("service ah_touchd /vendor/bin/ah-touchd"));
@@ -3026,7 +3165,8 @@ mod tests {
         assert!(batch.contains("bluetooth_address"));
         assert!(batch.contains("stay_on_while_plugged_in 0"));
         assert!(batch.contains("adb_enabled 0"));
-        assert!(batch.contains("bluetooth_on 0"));
+        assert!(batch.contains("bluetooth_on 1"));
+        assert!(batch.contains("cmd bluetooth_manager enable"));
         assert!(batch.contains("private_dns_mode off"));
         assert!(batch.contains("disable_ipv6"));
         assert!(batch.contains("tcp_fastopen"));
