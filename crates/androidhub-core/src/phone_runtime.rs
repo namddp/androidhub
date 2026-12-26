@@ -1029,7 +1029,7 @@ pub fn compute_identity_signature(data_root: &Path, phone: &phones::PhoneProfile
     let up = phones::resolve_phone_uptime_profile(data_root, phone);
 
     let payload = format!(
-        "ah-early-v5|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|berberis-0.2.3",
+        "ah-early-v6|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|berberis-0.2.3",
         phone.preset,
         p.model,
         p.fingerprint,
@@ -1383,6 +1383,9 @@ fn apply_identity_with_resetprop(
                 }
             }
         }
+        // Unlock 60 FPS refresh (prevent gpu_config.sh from capping host mode to 30 FPS) & silence noisy gralloc logs
+        lines.push("$RP ro.boot.redroid_fps '60'".to_string());
+        lines.push("$RP persist.log.tag.GRALLOC-GBM 'S'".to_string());
         lines.push(format!("$RP ro.product.marketname '{}'", p.display_name));
         lines.push(format!("$RP ro.product.system.marketname '{}'", p.display_name));
         lines.push(format!("$RP ro.product.vendor.marketname '{}'", p.display_name));
@@ -1688,6 +1691,7 @@ pub fn build_redroid_wifi_script(phone: &phones::PhoneProfile) -> String {
          ip link show wlan1 >/dev/null 2>&1 || exit 0\n\
          killall hostapd 2>/dev/null || true\n\
          if [ -f /data/local/tmp/ah_dnsmasq.pid ]; then kill $(cat /data/local/tmp/ah_dnsmasq.pid) 2>/dev/null || true; fi\n\
+         killall dnsmasq 2>/dev/null || true\n\
          cat > /data/local/tmp/ah_hostapd.conf << 'EOF_HAPD'\n\
 interface=wlan1\n\
 driver=nl80211\n\
@@ -1716,7 +1720,9 @@ EOF_HAPD\n\
          /vendor/bin/hw/hostapd -B /data/local/tmp/ah_hostapd.conf >/data/local/tmp/ah_hostapd.log 2>&1 || true\n\
          sleep 1\n\
          ip addr replace 192.168.1.1/24 dev wlan1 2>/dev/null || true\n\
-         /system/bin/dnsmasq --interface=wlan1 --bind-interfaces --listen-address=192.168.1.1 --dhcp-range=192.168.1.15,192.168.1.60,255.255.255.0,12h --dhcp-option=3,192.168.1.1 --dhcp-option=6,8.8.8.8,1.1.1.1 --dhcp-leasefile=/data/local/tmp/ah_dhcp.leases --pid-file=/data/local/tmp/ah_dnsmasq.pid 2>/dev/null || true\n\
+         # Feed an open sleeping stdin pipe + --port=0 so AOSP dnsmasq never busy-loops at 100% CPU on /dev/null EOF,\n\
+         # and hand out QEMU SLIRP local host DNS (10.0.2.3, <1ms RTT) so TikTok videos & ads resolve instantaneously.\n\
+         nohup sh -c '(while true; do sleep 3600; done) | /system/bin/dnsmasq --port=0 --no-daemon --interface=wlan1 --bind-interfaces --listen-address=192.168.1.1 --dhcp-range=192.168.1.15,192.168.1.60,255.255.255.0,12h --dhcp-option=3,192.168.1.1 --dhcp-option=6,10.0.2.3,1.1.1.1 --dhcp-leasefile=/data/local/tmp/ah_dhcp.leases --pid-file=/data/local/tmp/ah_dnsmasq.pid' </dev/null >/dev/null 2>&1 &\n\
          iptables -t nat -C POSTROUTING -s 192.168.1.0/24 -o eth0 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s 192.168.1.0/24 -o eth0 -j MASQUERADE 2>/dev/null || true\n\
          iptables -C FORWARD -i wlan1 -o eth0 -j ACCEPT 2>/dev/null || iptables -A FORWARD -i wlan1 -o eth0 -j ACCEPT 2>/dev/null || true\n\
          iptables -C FORWARD -i eth0 -o wlan1 -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -A FORWARD -i eth0 -o wlan1 -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true\n\
@@ -2002,6 +2008,16 @@ pub fn build_redroid_post_boot_batch_script(
          settings put global device_provisioned 1 2>/dev/null || true\n\
          settings put secure user_setup_complete 1 2>/dev/null || true\n\
          settings put global bluetooth_on 0 2>/dev/null || true\n\
+         settings put global private_dns_mode off 2>/dev/null || true\n\
+         echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || true\n\
+         echo 1 > /proc/sys/net/ipv6/conf/default/disable_ipv6 2>/dev/null || true\n\
+         echo 1 > /proc/sys/net/ipv6/conf/eth0/disable_ipv6 2>/dev/null || true\n\
+         echo 1 > /proc/sys/net/ipv6/conf/wlan0/disable_ipv6 2>/dev/null || true\n\
+         echo 3 > /proc/sys/net/ipv4/tcp_fastopen 2>/dev/null || true\n\
+         echo 4194304 > /proc/sys/net/core/rmem_max 2>/dev/null || true\n\
+         echo 4194304 > /proc/sys/net/core/wmem_max 2>/dev/null || true\n\
+         echo '4096 131072 4194304' > /proc/sys/net/ipv4/tcp_rmem 2>/dev/null || true\n\
+         echo '4096 65536 4194304' > /proc/sys/net/ipv4/tcp_wmem 2>/dev/null || true\n\
          settings put global window_animation_scale 0.5 2>/dev/null || true\n\
          settings put global transition_animation_scale 0.5 2>/dev/null || true\n\
          settings put global animator_duration_scale 0.5 2>/dev/null || true\n\
@@ -2390,6 +2406,8 @@ mod tests {
         assert!(w.contains("interface=wlan1"));
         assert!(w.contains("/vendor/bin/hw/hostapd"));
         assert!(w.contains("/system/bin/dnsmasq"));
+        assert!(w.contains("--port=0 --no-daemon"));
+        assert!(w.contains("--dhcp-option=6,10.0.2.3,1.1.1.1"));
         assert!(w.contains("MASQUERADE"));
         assert!(w.contains("cmd wifi connect-network 'NTT-FLETS-5G-1688' wpa2"));
     }
@@ -2444,6 +2462,9 @@ mod tests {
         assert!(batch.contains("$RP ro.debuggable '0'"));
         assert!(batch.contains("$RP ro.secure '1'"));
         assert!(batch.contains("bluetooth_on 0"));
+        assert!(batch.contains("private_dns_mode off"));
+        assert!(batch.contains("disable_ipv6"));
+        assert!(batch.contains("tcp_fastopen"));
         assert!(batch.contains("http_proxy '127.0.0.1:28100'"));
         assert!(batch.contains("nohup sh /data/local/tmp/ah_wifi_setup.sh </dev/null"));
         assert!(batch.contains("\"64\""));
